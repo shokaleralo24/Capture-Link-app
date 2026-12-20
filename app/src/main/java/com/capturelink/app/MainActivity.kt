@@ -49,7 +49,7 @@ class MainActivity : Activity() {
         }
         addressInput = EditText(this).apply {
             hint = "ভিডিও ওয়েবপেজের URL দিন"
-            singleLine = true
+            isSingleLine = true
             textSize = 14f
             setText("https://")
             setPadding(dp(12), dp(8), dp(12), dp(8))
