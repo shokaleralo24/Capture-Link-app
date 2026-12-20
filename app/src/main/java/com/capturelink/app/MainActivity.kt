@@ -1,31 +1,43 @@
 package com.capturelink.app
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import java.util.Locale
 
 class MainActivity : Activity() {
@@ -33,24 +45,39 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var linkList: LinearLayout
     private lateinit var emptyText: TextView
-    private lateinit var webView: WebView
+    private lateinit var webHolder: FrameLayout
+    private lateinit var root: LinearLayout
+    private var webView: WebView? = null
+    private var fullscreenView: View? = null
+    private var chrome: Chrome? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
-    /** Captured video URL -> the Referer that page actually sent with it (insertion order kept). */
-    private val captured = LinkedHashMap<String, String>()
+    private data class Captured(val url: String, val referer: String, val name: String)
+
+    private val captured = LinkedHashMap<String, Captured>()
     private val lock = Any()
+    private val ui = Handler(Looper.getMainLooper())
+    private var refreshQueued = false
 
-    @Volatile private var currentPageUrl: String = ""
+    /** Every Capture press starts a new session; links from older sessions are ignored. */
+    @Volatile private var session = 0
+    /** Links are accepted only after the newly requested page has actually started loading. */
+    @Volatile private var acceptLinks = false
+    @Volatile private var currentPageUrl = ""
+    @Volatile private var currentTitle = ""
     @Volatile private var hasManifest = false
-    private var webUserAgent: String = ""
+    /** Site the user opened; the main page is not allowed to jump away to other sites (ads). */
+    @Volatile private var allowedSite = ""
+    private var webUserAgent = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildScreen()
-        configureWebView()
+        createWebView()
     }
 
     private fun buildScreen() {
-        val root = LinearLayout(this).apply {
+        root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(10))
             setBackgroundColor(Color.rgb(245, 247, 250))
@@ -66,8 +93,10 @@ class MainActivity : Activity() {
             isSingleLine = true
             textSize = 14f
             setText("https://")
+            imeOptions = EditorInfo.IME_ACTION_GO
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setBackgroundColor(Color.WHITE)
+            setOnEditorActionListener { _, _, _ -> loadPage(); true }
         }
         val captureButton = Button(this).apply {
             text = "Capture / পেজ খুলুন"
@@ -84,7 +113,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         linksHeader.addView(TextView(this).apply {
-            text = "ভিডিও লিংক"
+            text = "ভিডিও লিংক (চাপলেই প্লে হবে)"
             textSize = 13f
             setTextColor(Color.DKGRAY)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -106,8 +135,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
             addView(linkList)
         }
-
-        webView = WebView(this)
+        webHolder = FrameLayout(this)
         val webLabel = TextView(this).apply {
             text = "ওয়েবপেজ"
             textSize = 13f
@@ -119,200 +147,358 @@ class MainActivity : Activity() {
         root.addView(captureButton, matchWrap())
         root.addView(status)
         root.addView(linksHeader, matchWrap())
-        root.addView(linkScroll, LinearLayout.LayoutParams(-1, dp(150)))
+        root.addView(linkScroll, LinearLayout.LayoutParams(-1, dp(170)))
         root.addView(webLabel)
-        root.addView(webView, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(webHolder, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
     }
 
-    private fun configureWebView() {
-        webView.settings.javaScriptEnabled = true
-        webView.settings.domStorageEnabled = true
-        webView.settings.mediaPlaybackRequiresUserGesture = false
-        webUserAgent = webView.settings.userAgentString ?: ""
-        webView.webChromeClient = WebChromeClient()
-        webView.addJavascriptInterface(PageScanner(), "CaptureBridge")
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                if (request != null) {
-                    val url = request.url?.toString().orEmpty()
-                    if (request.isForMainFrame) currentPageUrl = url
-                    if (isMediaUrl(url)) {
-                        val headers = request.requestHeaders ?: emptyMap<String, String>()
-                        val sentReferer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                        addCaptured(url, if (!sentReferer.isNullOrBlank()) sentReferer else currentPageUrl)
-                    }
+    private fun createWebView() {
+        val wv = WebView(this)
+        val s = wv.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        @Suppress("DEPRECATION")
+        s.databaseEnabled = true
+        s.mediaPlaybackRequiresUserGesture = false
+        s.loadWithOverviewMode = true
+        s.useWideViewPort = true
+        s.builtInZoomControls = true
+        s.displayZoomControls = false
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        s.cacheMode = WebSettings.LOAD_DEFAULT
+        s.loadsImagesAutomatically = true
+        // Pop-up ads: windows are "supported" so we can catch and block them instead of letting them replace the page
+        s.setSupportMultipleWindows(true)
+        s.javaScriptCanOpenWindowsAutomatically = false
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        webUserAgent = s.userAgentString ?: ""
+        wv.addJavascriptInterface(PageScanner(), "CaptureBridge")
+        val c = Chrome(); chrome = c; wv.webChromeClient = c
+        wv.webViewClient = Client()
+        webHolder.removeAllViews()
+        webHolder.addView(wv, FrameLayout.LayoutParams(-1, -1))
+        webView = wv
+    }
+
+    private inner class Chrome : WebChromeClient() {
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+            if (!title.isNullOrBlank() && !title.startsWith("http")) currentTitle = title.trim()
+        }
+
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            if (newProgress == 100) scanPage()
+        }
+
+        /** Block pop-up / new-window ads. */
+        override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+            runOnUiThread { status.text = "পপ-আপ বিজ্ঞাপন আটকানো হয়েছে" }
+            return false
+        }
+
+        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+            if (view == null) return
+            fullscreenView?.let { (window.decorView as ViewGroup).removeView(it) }
+            fullscreenView = view
+            fullscreenCallback = callback
+            view.setBackgroundColor(Color.BLACK)
+            (window.decorView as ViewGroup).addView(view, FrameLayout.LayoutParams(-1, -1))
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
+
+        override fun onHideCustomView() {
+            fullscreenView?.let { (window.decorView as ViewGroup).removeView(it) }
+            fullscreenView = null
+            fullscreenCallback?.onCustomViewHidden()
+            fullscreenCallback = null
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
+    }
+
+    private inner class Client : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            if (request != null && acceptLinks) {
+                val url = request.url?.toString().orEmpty()
+                if (isMediaUrl(url)) {
+                    val headers = request.requestHeaders ?: emptyMap<String, String>()
+                    val sent = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+                    addCaptured(session, url, if (!sent.isNullOrBlank()) sent else currentPageUrl, currentTitle)
                 }
-                return super.shouldInterceptRequest(view, request)
             }
+            return super.shouldInterceptRequest(view, request)
+        }
 
-            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                if (!url.isNullOrBlank()) currentPageUrl = url
-                runOnUiThread { status.text = "পেজ লোড হচ্ছে…" }
+        /** Keep the main page on the site the user opened: ad redirects to other sites/apps are blocked. */
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val uri = request?.url ?: return false
+            val scheme = (uri.scheme ?: "").lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
+                runOnUiThread { status.text = "অ্যাপ/বিজ্ঞাপন খোলার চেষ্টা আটকানো হয়েছে" }
+                return true
             }
+            if (!request.isForMainFrame) return false
+            val target = baseDomain(uri.host)
+            if (allowedSite.isNotEmpty() && target.isNotEmpty() && target != allowedSite) {
+                runOnUiThread { status.text = "অন্য সাইটে রিডাইরেক্ট আটকানো হয়েছে: ${uri.host}" }
+                return true
+            }
+            return false
+        }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                runOnUiThread { status.text = "পেজ লোড হয়েছে — ভিডিও চালু/প্লে করলে আরও লিংক পাওয়া যেতে পারে" }
-                scanPage()
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            if (url.isNullOrBlank() || url == "about:blank") return
+            currentPageUrl = url
+            acceptLinks = true
+            runOnUiThread { status.text = "পেজ লোড হচ্ছে…" }
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            super.onPageFinished(view, url)
+            if (url.isNullOrBlank() || url == "about:blank") return
+            view?.title?.let { if (it.isNotBlank() && !it.startsWith("http")) currentTitle = it.trim() }
+            runOnUiThread {
+                if (captureCount() == 0) status.text = "পেজ লোড হয়েছে — ভিডিও প্লে করলে লিংক পাওয়া যেতে পারে"
             }
+            scanPage()
+            ui.postDelayed({ scanPage() }, 3000)
+        }
+
+        /** A crashing/heavy page must not take the whole app down: rebuild the browser instead. */
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            runOnUiThread {
+                webHolder.removeAllViews()
+                try { view?.destroy() } catch (_: Throwable) {}
+                webView = null
+                createWebView()
+                status.text = "পেজটি ভারী ছিল, ব্রাউজার আবার চালু হয়েছে — আবার Capture চাপুন"
+            }
+            return true
         }
     }
 
     private fun loadPage() {
         var url = addressInput.text.toString().trim()
-        if (url.isEmpty() || url == "https://") {
-            toast("প্রথমে ওয়েবপেজের URL দিন")
-            return
-        }
+        if (url.isEmpty() || url == "https://") { toast("প্রথমে ওয়েবপেজের URL দিন"); return }
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) url = "https://$url"
-        if (Uri.parse(url).host.isNullOrBlank()) {
-            toast("সঠিক ওয়েব URL দিন")
-            return
-        }
+        val host = Uri.parse(url).host
+        if (host.isNullOrBlank()) { toast("সঠিক ওয়েব URL দিন"); return }
+
+        // Reset only the captured links (cookies, logins and cache stay as they are)
+        session++
+        acceptLinks = false
         synchronized(lock) { captured.clear() }
         hasManifest = false
+        currentTitle = ""
         currentPageUrl = url
+        allowedSite = baseDomain(host)
         refreshLinkButtons()
-        status.text = "নতুন পেজ খোলা হচ্ছে…"
+        status.text = "নতুন করে ক্যাপচার শুরু হচ্ছে…"
         addressInput.setText(url)
-        webView.loadUrl(url)
+        val wv = webView ?: run { createWebView(); webView!! }
+        wv.stopLoading()
+        wv.loadUrl("about:blank")
+        val mySession = session
+        ui.postDelayed({ if (mySession == session) webView?.loadUrl(url) }, 150)
     }
 
     private fun scanPage() {
-        val js = """(function(){
-          var ref = String(location.href);
-          function send(u){ if(u && window.CaptureBridge) window.CaptureBridge.found(String(u), ref); }
-          document.querySelectorAll('video,source').forEach(function(e){send(e.currentSrc||e.src||e.getAttribute('src'));});
-          try { performance.getEntriesByType('resource').forEach(function(e){send(e.name);}); } catch(x){}
-          try { document.querySelectorAll('[src]').forEach(function(e){send(e.src);}); } catch(x){}
-        })();"""
-        webView.evaluateJavascript(js, null)
+        val js = """(function(){try{
+          var out=[],seen={},t=String(document.title||''),ref=String(location.href);
+          function add(u){ if(!u) return; u=String(u); if(seen[u]) return; seen[u]=1; if(out.length<300) out.push(u); }
+          var m=document.querySelectorAll('video,source,audio'); for(var i=0;i<m.length;i++){add(m[i].currentSrc||m[i].src||m[i].getAttribute('src'));}
+          try{var r=performance.getEntriesByType('resource'); for(var j=r.length-1;j>=0&&j>r.length-400;j--) add(r[j].name);}catch(e){}
+          if(window.CaptureBridge) window.CaptureBridge.found(JSON.stringify(out), ref, t);
+        }catch(e){}})();"""
+        ui.post { try { webView?.evaluateJavascript(js, null) } catch (_: Throwable) {} }
     }
 
     private inner class PageScanner {
         @JavascriptInterface
-        fun found(url: String, pageUrl: String) {
-            if (isMediaUrl(url)) addCaptured(url, if (pageUrl.isNotBlank()) pageUrl else currentPageUrl)
+        fun found(json: String, pageUrl: String, title: String) {
+            if (!acceptLinks) return
+            val mySession = session
+            val list = try { JSONArray(json) } catch (_: Throwable) { return }
+            val name = if (title.isNotBlank() && !title.startsWith("http")) title.trim() else currentTitle
+            for (i in 0 until list.length()) {
+                val u = list.optString(i)
+                if (isMediaUrl(u)) addCaptured(mySession, u, if (pageUrl.isNotBlank()) pageUrl else currentPageUrl, name)
+            }
         }
     }
 
-    private fun addCaptured(url: String, referer: String) {
+    private fun addCaptured(fromSession: Int, url: String, referer: String, pageTitle: String) {
+        if (fromSession != session) return
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
-        if (!isMediaUrl(url)) return
-        val path = url.lowercase(Locale.ROOT).substringBefore('#').substringBefore('?')
-        val isManifest = path.endsWith(".m3u8") || path.endsWith(".mpd") ||
-            url.lowercase(Locale.ROOT).contains(".m3u8?") || url.lowercase(Locale.ROOT).contains(".mpd?")
-        // Once a playlist (m3u8/mpd) is found, its small segment pieces are not shown as separate buttons
-        val isSegment = path.endsWith(".ts") || path.endsWith(".m4s")
+        val lower = url.lowercase(Locale.ROOT)
+        val path = lower.substringBefore('#').substringBefore('?')
+        val isManifest = path.endsWith(".m3u8") || path.endsWith(".mpd") || lower.contains(".m3u8?") || lower.contains(".mpd?")
+        val isSegment = path.endsWith(".m4s")
         if (isSegment && hasManifest) return
         if (isManifest) hasManifest = true
+        val name = channelName(url, pageTitle)
         val added = synchronized(lock) {
-            if (captured.containsKey(url)) false else { captured[url] = referer; true }
+            if (fromSession != session || captured.containsKey(url) || captured.size >= 150) false
+            else {
+                // After a playlist appears, drop segment pieces that were caught before it
+                if (isManifest) captured.keys.removeAll { k ->
+                    val p = k.lowercase(Locale.ROOT).substringBefore('?')
+                    p.endsWith(".m4s")
+                }
+                captured[url] = Captured(url, referer, name); true
+            }
         }
-        if (added) runOnUiThread { refreshLinkButtons() }
+        if (added) queueRefresh()
     }
 
-    /** Link in the RasVibe format: URL|Referer=... */
-    private fun linkWithReferer(url: String, referer: String): String =
+    /** Rebuilding buttons is batched so pages firing hundreds of requests can't freeze the app. */
+    private fun queueRefresh() {
+        ui.post {
+            if (refreshQueued) return@post
+            refreshQueued = true
+            ui.postDelayed({ refreshQueued = false; refreshLinkButtons() }, 300)
+        }
+    }
+
+    private fun captureCount() = synchronized(lock) { captured.size }
+
+    /** Channel/video name: from the URL path when it names the stream, otherwise the page title. */
+    private fun channelName(url: String, pageTitle: String): String {
+        val generic = setOf("index", "master", "playlist", "chunklist", "manifest", "stream", "live", "video", "mono",
+            "hls", "dash", "play", "tracks-v1a1", "main", "media", "output", "prog_index", "iframes", "default", "hd", "sd", "1", "0")
+        val segs = Uri.parse(url).pathSegments.orEmpty().map { Uri.decode(it) }
+        var fromUrl = ""
+        for (i in segs.indices.reversed()) {
+            var seg = segs[i].substringBeforeLast('.')
+            seg = seg.replace(Regex("[_\\-+]+"), " ").trim()
+            val key = seg.lowercase(Locale.ROOT)
+            if (seg.length < 2 || key in generic || key.startsWith("chunklist") || key.startsWith("index") ||
+                key.matches(Regex("[0-9a-f]{12,}")) || key.matches(Regex("[0-9 ]+")) || key.matches(Regex("(\\d+p|v\\d+|[a-z]?\\d{3,4})"))) continue
+            fromUrl = seg
+            break
+        }
+        val title = pageTitle.trim()
+        return when {
+            fromUrl.isNotEmpty() && title.isNotEmpty() && !title.contains(fromUrl, true) -> "$fromUrl — $title"
+            fromUrl.isNotEmpty() -> fromUrl
+            title.isNotEmpty() -> title
+            else -> Uri.parse(url).host ?: "ভিডিও"
+        }
+    }
+
+    private fun linkWithReferer(url: String, referer: String) =
         if (referer.isBlank()) url else "$url|Referer=$referer"
 
     private fun refreshLinkButtons() {
-        val items = synchronized(lock) { captured.entries.map { it.key to it.value } }
+        val items = synchronized(lock) { captured.values.toList() }
         linkList.removeAllViews()
-        if (items.isEmpty()) {
-            linkList.addView(emptyText)
-            return
-        }
-        items.forEachIndexed { index, (url, referer) ->
-            linkList.addView(makeLinkButton(index + 1, url, referer), LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        if (items.isEmpty()) { linkList.addView(emptyText); return }
+        items.forEachIndexed { index, item ->
+            linkList.addView(makeLinkButton(index + 1, item), LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(dp(6), dp(4), dp(6), dp(4))
             })
         }
-        status.text = "${items.size}টি ভিডিও লিংক পাওয়া গেছে — যেকোনো বাটনে চাপুন"
+        status.text = "${items.size}টি ভিডিও লিংক পাওয়া গেছে — বাটনে চাপলেই প্লে হবে"
     }
 
     private fun linkType(url: String): String {
-        val path = url.lowercase(Locale.ROOT).substringBefore('#').substringBefore('?')
         val lower = url.lowercase(Locale.ROOT)
+        val path = lower.substringBefore('#').substringBefore('?')
         return when {
             path.endsWith(".m3u8") || lower.contains(".m3u8?") -> "M3U8"
             path.endsWith(".mpd") || lower.contains(".mpd?") -> "MPD"
-            path.contains('.') -> path.substringAfterLast('.').uppercase(Locale.ROOT).take(5)
+            path.substringAfterLast('/').contains('.') -> path.substringAfterLast('.').uppercase(Locale.ROOT).take(5)
             else -> "VIDEO"
         }
     }
 
-    private fun makeLinkButton(number: Int, url: String, referer: String): TextView {
-        val uri = Uri.parse(url)
-        val name = uri.lastPathSegment ?: url
-        return TextView(this).apply {
-            text = "$number. ${linkType(url)}  •  ${uri.host ?: ""}\n$name"
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            setTypeface(null, Typeface.BOLD)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+    private fun makeLinkButton(number: Int, item: Captured): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             background = GradientDrawable().apply {
                 setColor(Color.rgb(23, 105, 224))
                 cornerRadius = dp(10).toFloat()
             }
             isClickable = true
             isFocusable = true
-            setOnClickListener { showLinkPopup(number, url, referer) }
+            setOnClickListener { playLink(linkWithReferer(item.url, item.referer), item.name) }
         }
-    }
-
-    private fun showLinkPopup(number: Int, url: String, referer: String) {
-        val full = linkWithReferer(url, referer)
-        val message = "Video URL:\n$url\n\nReferer:\n${if (referer.isBlank()) "(নেই)" else referer}"
-        AlertDialog.Builder(this)
-            .setTitle("লিংক $number (${linkType(url)})")
-            .setMessage(message)
-            .setPositiveButton("▶ ভিডিও প্লে") { _, _ -> playLink(full, Uri.parse(url).lastPathSegment ?: "") }
-            .setNeutralButton("লিংক কপি") { _, _ -> copyText(full, "লিংক কপি হয়েছে (Referer সহ)") }
-            .setNegativeButton("বন্ধ", null)
-            .show()
+        box.addView(TextView(this).apply {
+            text = "$number. ▶ ${item.name}"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        box.addView(TextView(this).apply {
+            text = "${linkType(item.url)}  •  ${Uri.parse(item.url).host ?: ""}"
+            textSize = 11f
+            setTextColor(Color.rgb(210, 228, 255))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        return box
     }
 
     private fun playLink(link: String, title: String) {
-        val intent = Intent(this, PlayerActivity::class.java).apply {
+        startActivity(Intent(this, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_LINK, link)
             putExtra(PlayerActivity.EXTRA_TITLE, title)
             putExtra(PlayerActivity.EXTRA_USER_AGENT, webUserAgent)
-        }
-        startActivity(intent)
+        })
     }
 
     private fun copyAll() {
-        val all = synchronized(lock) { captured.entries.map { linkWithReferer(it.key, it.value) } }
-        if (all.isEmpty()) toast("এখনো কোনো লিংক পাওয়া যায়নি")
-        else copyText(all.joinToString("\n\n"), "${all.size}টি লিংক কপি হয়েছে")
-    }
-
-    private fun copyText(value: String, done: String) {
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("Captured video links", value))
-        toast(done)
+        val all = synchronized(lock) { captured.values.map { "${it.name}\n${linkWithReferer(it.url, it.referer)}" } }
+        if (all.isEmpty()) { toast("এখনো কোনো লিংক পাওয়া যায়নি"); return }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Captured video links", all.joinToString("\n\n")))
+        toast("${all.size}টি লিংক কপি হয়েছে")
     }
 
     private fun isMediaUrl(raw: String): Boolean {
+        if (raw.isBlank() || raw.startsWith("blob:") || raw.startsWith("data:")) return false
         val value = raw.lowercase(Locale.ROOT).substringBefore('#')
         val path = value.substringBefore('?')
-        val extensions = listOf(".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpg", ".mpeg", ".3gp", ".m3u8", ".mpd", ".ts", ".m4s", ".mp3", ".aac", ".m4a", ".ogg")
-        return extensions.any { path.endsWith(it) } ||
-            (value.contains(".m3u8?") || value.contains(".mpd?")) ||
+        // .ts video pieces are never captured
+        if (path.endsWith(".ts")) return false
+        val ext = listOf(".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpg", ".mpeg", ".3gp", ".flv", ".m3u8", ".mpd", ".m4s", ".mp3", ".m4a")
+        return ext.any { path.endsWith(it) } || value.contains(".m3u8?") || value.contains(".mpd?") ||
             (value.contains("/manifest") && (value.contains("dash") || value.contains("hls")))
     }
 
+    /** example.com from www.m.example.com; keeps 3 labels for domains like site.com.bd */
+    private fun baseDomain(host: String?): String {
+        val h = (host ?: "").lowercase(Locale.ROOT).trim('.')
+        if (h.isEmpty() || h.matches(Regex("[0-9.]+")) || h.contains(':')) return h
+        val p = h.split('.')
+        if (p.size <= 2) return h
+        val second = p[p.size - 2]
+        val shortSecond = second in setOf("com", "net", "org", "co", "gov", "edu", "ac", "info", "biz")
+        return if (shortSecond && p.last().length == 2) p.takeLast(3).joinToString(".") else p.takeLast(2).joinToString(".")
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (fullscreenView != null) { chrome?.onHideCustomView(); return }
+        val wv = webView
+        if (wv != null && wv.canGoBack()) wv.goBack() else super.onBackPressed()
+    }
+
+    override fun onPause() { super.onPause(); webView?.onPause() }
+    override fun onResume() { super.onResume(); webView?.onResume() }
+
     private fun matchWrap() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
 
     override fun onDestroy() {
-        webView.destroy()
+        ui.removeCallbacksAndMessages(null)
+        webView?.destroy()
         super.onDestroy()
     }
 }
