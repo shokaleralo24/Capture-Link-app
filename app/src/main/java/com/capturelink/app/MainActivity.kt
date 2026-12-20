@@ -37,6 +37,10 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import java.util.Locale
 
@@ -52,7 +56,7 @@ class MainActivity : Activity() {
     private var chrome: Chrome? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
-    private data class Captured(val url: String, val referer: String, val name: String)
+    private data class Captured(val url: String, val referer: String, val name: String, val kind: String = "")
 
     private val captured = LinkedHashMap<String, Captured>()
     private val lock = Any()
@@ -69,6 +73,7 @@ class MainActivity : Activity() {
     /** Site the user opened; the main page is not allowed to jump away to other sites (ads). */
     @Volatile private var allowedSite = ""
     private var webUserAgent = ""
+    private var documentStartHook = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -176,6 +181,8 @@ class MainActivity : Activity() {
         wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         webUserAgent = s.userAgentString ?: ""
         wv.addJavascriptInterface(PageScanner(), "CaptureBridge")
+        installFrameHook(wv)
+        installServiceWorkerCapture()
         val c = Chrome(); chrome = c; wv.webChromeClient = c
         wv.webViewClient = Client()
         webHolder.removeAllViews()
@@ -262,6 +269,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (captureCount() == 0) status.text = "পেজ লোড হয়েছে — ভিডিও প্লে করলে লিংক পাওয়া যেতে পারে"
             }
+            if (!documentStartHook) try { view?.evaluateJavascript(frameHook, null) } catch (_: Throwable) {}
             scanPage()
             ui.postDelayed({ scanPage() }, 3000)
         }
@@ -277,6 +285,102 @@ class MainActivity : Activity() {
             }
             return true
         }
+    }
+
+
+    /** Runs at document start inside the page AND every embedded player frame (iframes, cross-origin too). */
+    private val frameHook = """(function(){
+ if(window.__clHook) return; window.__clHook=1;
+ var sent={};
+ function post(u,k){ try{ if(!u) return; u=String(u); if(u.indexOf('blob:')===0||u.indexOf('data:')===0) return;
+   try{ u=new URL(u, location.href).href; }catch(e){}
+   if(sent[u]) return; sent[u]=1;
+   var m=JSON.stringify({u:u,r:String(location.href),k:k||'',t:String(document.title||''),top:(window===window.top)});
+   if(window.CaptureLinkFrames&&window.CaptureLinkFrames.postMessage) window.CaptureLinkFrames.postMessage(m);
+   else if(window.CaptureBridge&&window.CaptureBridge.frame) window.CaptureBridge.frame(m);
+ }catch(e){} }
+ var RX=/\.(m3u8|mpd|mp4|m4v|mkv|webm|mov|flv|mp3|m4a)(\?|#|$)/i;
+ function kindOf(ct){ ct=String(ct||'').toLowerCase();
+   if(ct.indexOf('mpegurl')>=0) return 'm3u8'; if(ct.indexOf('dash+xml')>=0) return 'mpd';
+   if(ct.indexOf('video/')===0&&ct.indexOf('mp2t')<0) return 'video'; return ''; }
+ function check(u,ct,body){ var k=kindOf(ct);
+   if(!k&&body){ body=String(body).slice(0,200).replace(/^\s+/,''); if(body.indexOf('#EXTM3U')===0) k='m3u8'; else if(body.indexOf('<MPD')>=0) k='mpd'; }
+   if(k) post(u,k); else if(RX.test(String(u))) post(u,''); }
+ try{ var of=window.fetch; if(of) window.fetch=function(){ var a=arguments,req=a[0],u=(req&&req.url)?req.url:req;
+   var pr=of.apply(this,a); try{ pr.then(function(res){ try{ var ct=res.headers.get('content-type')||'', ru=res.url||u;
+     if(kindOf(ct)) post(ru,kindOf(ct)); else if(RX.test(String(ru))) post(ru,'');
+     else if(/text|octet|json|^$/.test(ct)&&!/json/.test(ct)){ res.clone().text().then(function(b){check(ru,'',b);}).catch(function(){}); }
+   }catch(e){} }).catch(function(){}); }catch(e){} return pr; }; }catch(e){}
+ try{ var X=XMLHttpRequest.prototype,oo=X.open,os=X.send;
+   X.open=function(m,u){ this.__clu=u; return oo.apply(this,arguments); };
+   X.send=function(){ var x=this; try{ x.addEventListener('load',function(){ try{ var ct=x.getResponseHeader('content-type')||'', ru=x.responseURL||x.__clu, b='';
+     if(x.responseType===''||x.responseType==='text') b=x.responseText; check(ru,ct,b); }catch(e){} }); }catch(e){} return os.apply(this,arguments); };
+ }catch(e){}
+ try{ var d=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
+   if(d&&d.set) Object.defineProperty(HTMLMediaElement.prototype,'src',{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){ post(v,'video'); return d.set.call(this,v);} });
+ }catch(e){}
+ function scan(){ try{ var m=document.querySelectorAll('video,source,audio'); for(var i=0;i<m.length;i++){ var v=m[i].currentSrc||m[i].src||m[i].getAttribute('src'); if(v) post(v,'video'); }
+   var h=document.documentElement?document.documentElement.innerHTML:''; if(h.length>1500000) h=h.slice(0,1500000);
+   var re=/https?:\\?\/\\?\/[^"'\s<>()]+?\.(m3u8|mpd|mp4)(\?[^"'\s<>()]*)?/gi, r, c=0;
+   while((r=re.exec(h))&&c<60){ c++; post(r[0].replace(/\\\//g,'/'),''); }
+ }catch(e){} }
+ document.addEventListener('DOMContentLoaded',scan); window.addEventListener('load',scan);
+ document.addEventListener('play',function(e){ try{ var v=e.target; post(v.currentSrc||v.src,'video'); }catch(x){} },true);
+ var n=0, iv=setInterval(function(){ scan(); if(++n>20) clearInterval(iv); },3000);
+})();"""
+
+    /** Players that load video through a service worker are also caught. */
+    private fun installServiceWorkerCapture() {
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)) {
+                ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(object : ServiceWorkerClientCompat() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                        if (acceptLinks) {
+                            val url = request.url?.toString().orEmpty()
+                            if (isMediaUrl(url)) {
+                                val sent = request.requestHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
+                                addCaptured(session, url, if (!sent.isNullOrBlank()) sent else currentPageUrl, currentTitle)
+                            }
+                        }
+                        return null
+                    }
+                })
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun installFrameHook(wv: WebView) {
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.addWebMessageListener(wv, "CaptureLinkFrames", setOf("*")) { _, message, _, _, _ ->
+                    message.data?.let { handleFrameMessage(it) }
+                }
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(wv, frameHook, setOf("*"))
+                documentStartHook = true
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun handleFrameMessage(json: String) {
+        if (!acceptLinks) return
+        val mySession = session
+        try {
+            val o = org.json.JSONObject(json)
+            val url = o.optString("u")
+            val kind = o.optString("k")
+            val frameUrl = o.optString("r")
+            val isTop = o.optBoolean("top", false)
+            // Name: main page title (embedded players usually have meaningless titles)
+            val t = o.optString("t")
+            val name = if (isTop && t.isNotBlank() && !t.startsWith("http")) t.trim() else currentTitle
+            if (kind.isNotEmpty() || isMediaUrl(url)) {
+                if (Uri.parse(url).path.orEmpty().lowercase(Locale.ROOT).endsWith(".ts")) return
+                addCaptured(mySession, url, if (frameUrl.startsWith("http")) frameUrl else currentPageUrl, name, kind)
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun loadPage() {
@@ -317,6 +421,9 @@ class MainActivity : Activity() {
 
     private inner class PageScanner {
         @JavascriptInterface
+        fun frame(json: String) = handleFrameMessage(json)
+
+        @JavascriptInterface
         fun found(json: String, pageUrl: String, title: String) {
             if (!acceptLinks) return
             val mySession = session
@@ -329,12 +436,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addCaptured(fromSession: Int, url: String, referer: String, pageTitle: String) {
+    private fun addCaptured(fromSession: Int, url: String, referer: String, pageTitle: String, kind: String = "") {
         if (fromSession != session) return
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
         val lower = url.lowercase(Locale.ROOT)
         val path = lower.substringBefore('#').substringBefore('?')
-        val isManifest = path.endsWith(".m3u8") || path.endsWith(".mpd") || lower.contains(".m3u8?") || lower.contains(".mpd?")
+        val isManifest = kind == "m3u8" || kind == "mpd" || path.endsWith(".m3u8") || path.endsWith(".mpd") || lower.contains(".m3u8?") || lower.contains(".mpd?")
         val isSegment = path.endsWith(".m4s")
         if (isSegment && hasManifest) return
         if (isManifest) hasManifest = true
@@ -347,7 +454,7 @@ class MainActivity : Activity() {
                     val p = k.lowercase(Locale.ROOT).substringBefore('?')
                     p.endsWith(".m4s")
                 }
-                captured[url] = Captured(url, referer, name); true
+                captured[url] = Captured(url, referer, name, kind); true
             }
         }
         if (added) queueRefresh()
@@ -435,7 +542,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         })
         box.addView(TextView(this).apply {
-            text = "${linkType(item.url)}  •  ${Uri.parse(item.url).host ?: ""}"
+            text = "${if (item.kind == "m3u8" || item.kind == "mpd") item.kind.uppercase(Locale.ROOT) else linkType(item.url)}  •  ${Uri.parse(item.url).host ?: ""}"
             textSize = 11f
             setTextColor(Color.rgb(210, 228, 255))
             maxLines = 1
