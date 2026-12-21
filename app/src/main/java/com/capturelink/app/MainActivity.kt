@@ -1,6 +1,8 @@
 package com.capturelink.app
 
 import android.app.Activity
+import android.app.Dialog
+import android.widget.CheckBox
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -38,6 +40,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -74,6 +78,14 @@ class MainActivity : Activity() {
     @Volatile private var allowedSite = ""
     private var webUserAgent = ""
     private var documentStartHook = false
+    private lateinit var desktopBox: CheckBox
+    private var browserDialog: Dialog? = null
+    private var browserDialogContainer: FrameLayout? = null
+    private var dialogTitle: TextView? = null
+    /** true while the dialog is open only because Cloudflare asked for human verification */
+    private var verifyDialog = false
+    private var finishScheduled = -1
+    private var chromeMajor = "131"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,6 +98,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(10))
             setBackgroundColor(Color.rgb(245, 247, 250))
+            // The hidden browser sits behind this screen; touches never reach it
+            isClickable = true
         }
         val heading = TextView(this).apply {
             text = "Capture Link"
@@ -141,21 +155,38 @@ class MainActivity : Activity() {
             addView(linkList)
         }
         webHolder = FrameLayout(this)
-        val webLabel = TextView(this).apply {
-            text = "ওয়েবপেজ"
-            textSize = 13f
-            setTextColor(Color.DKGRAY)
-            setPadding(0, dp(8), 0, dp(3))
+        val optionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
+        desktopBox = CheckBox(this).apply {
+            text = "ডেস্কটপ মোড (Chrome)"
+            textSize = 13f
+            isChecked = getSharedPreferences("capture", MODE_PRIVATE).getBoolean("desktop", true)
+            setOnCheckedChangeListener { _, on ->
+                getSharedPreferences("capture", MODE_PRIVATE).edit().putBoolean("desktop", on).apply()
+                webView?.let { applyIdentity(it) }
+                toast(if (on) "ডেস্কটপ Chrome হিসেবে খুলবে" else "মোবাইল Chrome হিসেবে খুলবে")
+            }
+        }
+        optionsRow.addView(desktopBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        optionsRow.addView(Button(this).apply {
+            text = "ব্রাউজার দেখুন"
+            textSize = 12f
+            setOnClickListener { openBrowserForCheck() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)))
         root.addView(heading)
         root.addView(addressInput, matchWrap())
         root.addView(captureButton, matchWrap())
+        root.addView(optionsRow, matchWrap())
         root.addView(status)
         root.addView(linksHeader, matchWrap())
-        root.addView(linkScroll, LinearLayout.LayoutParams(-1, dp(170)))
-        root.addView(webLabel)
-        root.addView(webHolder, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(root)
+        root.addView(linkScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        // Browser is attached (so pages and players really run) but hidden behind the app screen
+        val screen = FrameLayout(this)
+        screen.addView(webHolder, FrameLayout.LayoutParams(-1, -1))
+        screen.addView(root, FrameLayout.LayoutParams(-1, -1))
+        setContentView(screen)
     }
 
     private fun createWebView() {
@@ -179,7 +210,7 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        webUserAgent = s.userAgentString ?: ""
+        applyIdentity(wv)
         wv.addJavascriptInterface(PageScanner(), "CaptureBridge")
         installFrameHook(wv)
         installServiceWorkerCapture()
@@ -192,7 +223,8 @@ class MainActivity : Activity() {
 
     private inner class Chrome : WebChromeClient() {
         override fun onReceivedTitle(view: WebView?, title: String?) {
-            if (!title.isNullOrBlank() && !title.startsWith("http")) currentTitle = title.trim()
+            if (!title.isNullOrBlank() && !title.startsWith("http") && !isChallenge(title, null)) currentTitle = title.trim()
+            if (view?.url != "about:blank") onTitleOrPage(title, view?.url)
         }
 
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -265,7 +297,8 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             if (url.isNullOrBlank() || url == "about:blank") return
-            view?.title?.let { if (it.isNotBlank() && !it.startsWith("http")) currentTitle = it.trim() }
+            view?.title?.let { if (it.isNotBlank() && !it.startsWith("http") && !isChallenge(it, null)) currentTitle = it.trim() }
+            onTitleOrPage(view?.title, url)
             runOnUiThread {
                 if (captureCount() == 0) status.text = "পেজ লোড হয়েছে — ভিডিও প্লে করলে লিংক পাওয়া যেতে পারে"
             }
@@ -277,6 +310,7 @@ class MainActivity : Activity() {
         /** A crashing/heavy page must not take the whole app down: rebuild the browser instead. */
         override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
             runOnUiThread {
+                closeBrowserDialog()
                 webHolder.removeAllViews()
                 try { view?.destroy() } catch (_: Throwable) {}
                 webView = null
@@ -324,9 +358,15 @@ class MainActivity : Activity() {
    var re=/https?:\\?\/\\?\/[^"'\s<>()]+?\.(m3u8|mpd|mp4)(\?[^"'\s<>()]*)?/gi, r, c=0;
    while((r=re.exec(h))&&c<60){ c++; post(r[0].replace(/\\\//g,'/'),''); }
  }catch(e){} }
- document.addEventListener('DOMContentLoaded',scan); window.addEventListener('load',scan);
+ var clicked=[];
+ function autoplay(){ try{
+   var vs=document.querySelectorAll('video'); for(var i=0;i<vs.length;i++){ var v=vs[i]; if(v.paused){ try{ v.muted=true; var p=v.play(); if(p&&p.catch) p.catch(function(){}); }catch(e){} } }
+   var sel='.vjs-big-play-button,.jw-icon-display,.jw-display-icon-container,.plyr__control--overlaid,.fp-play,.fp-ui,.ytp-large-play-button,.play-button,.btn-play,.playbtn,[class*="play-btn"],[class*="big-play"],[aria-label="Play"],[title="Play"]';
+   var bs=document.querySelectorAll(sel); for(var j=0;j<bs.length&&j<4;j++){ var b=bs[j]; if(clicked.indexOf(b)>=0) continue; var r=b.getBoundingClientRect(); if(r.width<8||r.height<8) continue; clicked.push(b); try{ b.click(); }catch(e){} }
+ }catch(e){} }
+ document.addEventListener('DOMContentLoaded',scan); window.addEventListener('load',function(){ scan(); setTimeout(autoplay,1500); });
  document.addEventListener('play',function(e){ try{ var v=e.target; post(v.currentSrc||v.src,'video'); }catch(x){} },true);
- var n=0, iv=setInterval(function(){ scan(); if(++n>20) clearInterval(iv); },3000);
+ var n=0, iv=setInterval(function(){ scan(); if(n<8) autoplay(); if(++n>20) clearInterval(iv); },3000);
 })();"""
 
     /** Players that load video through a service worker are also caught. */
@@ -383,6 +423,136 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {}
     }
 
+
+    /** Identify as the real Chrome browser (desktop or mobile), not as an Android WebView. */
+    private fun applyIdentity(wv: WebView) {
+        val s = wv.settings
+        val base = try { WebSettings.getDefaultUserAgent(this) } catch (_: Throwable) { s.userAgentString ?: "" }
+        Regex("Chrome/(\\d+)").find(base)?.groupValues?.get(1)?.let { chromeMajor = it }
+        val desktop = desktopBox.isChecked
+        val ua = if (desktop)
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Safari/537.36"
+        else
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Mobile Safari/537.36"
+        s.userAgentString = ua
+        webUserAgent = ua
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
+        try {
+            // Don't announce the app package in every request (X-Requested-With)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST))
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, emptySet())
+        } catch (_: Throwable) {}
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                val full = "$chromeMajor.0.0.0"
+                fun brand(n: String, v: String, f: String) =
+                    UserAgentMetadata.BrandVersion.Builder().setBrand(n).setMajorVersion(v).setFullVersion(f).build()
+                val brands = listOf(brand("Google Chrome", chromeMajor, full), brand("Chromium", chromeMajor, full), brand("Not_A Brand", "24", "24.0.0.0"))
+                val b = UserAgentMetadata.Builder().setBrandVersionList(brands).setFullVersion(full)
+                if (desktop) b.setPlatform("Windows").setPlatformVersion("10.0.0").setArchitecture("x86").setBitness(64).setModel("").setMobile(false)
+                else b.setPlatform("Android").setPlatformVersion("10.0.0").setArchitecture("").setModel("K").setMobile(true)
+                WebSettingsCompat.setUserAgentMetadata(s, b.build())
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun isChallenge(title: String?, url: String?): Boolean {
+        val t = (title ?: "").lowercase(Locale.ROOT)
+        val u = (url ?: "").lowercase(Locale.ROOT)
+        return t.contains("just a moment") || t.contains("attention required") || t.contains("checking your browser") ||
+            t.contains("verify you are human") || t.contains("security check") || u.contains("__cf_chl") || u.contains("/cdn-cgi/challenge-platform")
+    }
+
+    private fun onTitleOrPage(title: String?, url: String?) {
+        runOnUiThread {
+            if (isChallenge(title, url)) {
+                if (browserDialog == null) {
+                    verifyDialog = true
+                    showBrowserDialog("মানুষ যাচাই (Cloudflare) — নিচের বক্সে টিক দিন")
+                    status.text = "Cloudflare যাচাই চাইছে — পপআপে যাচাই করুন"
+                }
+            } else if (verifyDialog && browserDialog != null && !title.isNullOrBlank()) {
+                verifyDialog = false
+                status.text = "যাচাই সম্পন্ন — লিংক খোঁজা চলছে…"
+                ui.postDelayed({ if (!verifyDialog) closeBrowserDialog() }, 1200)
+            }
+        }
+    }
+
+    private fun showBrowserDialog(heading: String) {
+        val wv = webView ?: return
+        if (browserDialog != null) { dialogTitle?.text = heading; return }
+        val d = Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.WHITE) }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            setBackgroundColor(Color.rgb(16, 35, 63))
+        }
+        val t = TextView(this).apply { text = heading; setTextColor(Color.WHITE); textSize = 14f; maxLines = 2 }
+        dialogTitle = t
+        bar.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(Button(this).apply { text = "বন্ধ"; setOnClickListener { closeBrowserDialog() } })
+        val holder = FrameLayout(this)
+        browserDialogContainer = holder
+        box.addView(bar, matchWrap())
+        box.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        holder.addView(wv, FrameLayout.LayoutParams(-1, -1))
+        d.setContentView(box)
+        d.setOnDismissListener {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            if (webView === wv) webHolder.addView(wv, FrameLayout.LayoutParams(-1, -1))
+            browserDialog = null
+            browserDialogContainer = null
+            dialogTitle = null
+            verifyDialog = false
+            // If links were already found while the page was open, close the hidden browser now
+            if (captureCount() > 0 && acceptLinks) scheduleFinish(session, 800)
+        }
+        browserDialog = d
+        d.show()
+    }
+
+    private fun closeBrowserDialog() {
+        try { browserDialog?.dismiss() } catch (_: Throwable) {}
+    }
+
+    /** Show the page so the user can check it themselves; reopen it if the browser was already closed. */
+    private fun openBrowserForCheck() {
+        val wv = webView
+        val cur = wv?.url
+        if (wv == null || cur.isNullOrBlank() || cur == "about:blank") {
+            if (addressInput.text.toString().trim().let { it.isEmpty() || it == "https://" }) { toast("প্রথমে ওয়েবপেজের URL দিন"); return }
+            loadPage()
+        }
+        verifyDialog = false
+        showBrowserDialog("ওয়েবপেজ — ভিডিও চালু করলে লিংক ধরা পড়বে")
+    }
+
+    /** After a link is found, wait a little for related links, then close the hidden browser. */
+    private fun scheduleFinish(forSession: Int, delayMs: Long = 5000) {
+        if (finishScheduled == forSession && delayMs >= 5000) return
+        finishScheduled = forSession
+        ui.postDelayed({ finishCapture(forSession, false) }, delayMs)
+    }
+
+    private fun finishCapture(forSession: Int, timedOut: Boolean) {
+        if (forSession != session || !acceptLinks) return
+        if (browserDialog != null) {
+            // The user is looking at the page (or verifying) — don't pull it away
+            ui.postDelayed({ finishCapture(forSession, timedOut) }, 4000)
+            return
+        }
+        acceptLinks = false
+        webView?.let { try { it.stopLoading(); it.loadUrl("about:blank") } catch (_: Throwable) {} }
+        val n = captureCount()
+        status.text = if (n > 0) "ক্যাপচার শেষ — ${n}টি লিংক পাওয়া গেছে, ব্রাউজার বন্ধ করা হয়েছে"
+            else "কোনো ভিডিও লিংক পাওয়া যায়নি — \"ব্রাউজার দেখুন\" চেপে নিজে ভিডিও চালু করে দেখুন"
+    }
+
     private fun loadPage() {
         var url = addressInput.text.toString().trim()
         if (url.isEmpty() || url == "https://") { toast("প্রথমে ওয়েবপেজের URL দিন"); return }
@@ -406,6 +576,8 @@ class MainActivity : Activity() {
         wv.loadUrl("about:blank")
         val mySession = session
         ui.postDelayed({ if (mySession == session) webView?.loadUrl(url) }, 150)
+        // Nothing found within 60 s: close the hidden browser
+        ui.postDelayed({ finishCapture(mySession, true) }, 60000)
     }
 
     private fun scanPage() {
@@ -457,7 +629,11 @@ class MainActivity : Activity() {
                 captured[url] = Captured(url, referer, name, kind); true
             }
         }
-        if (added) queueRefresh()
+        if (added) {
+            queueRefresh()
+            val playable = isManifest || kind == "video" || Regex("\\.(mp4|m4v|mkv|webm|mov|flv)$").containsMatchIn(path)
+            if (playable) ui.post { scheduleFinish(fromSession) }
+        }
     }
 
     /** Rebuilding buttons is batched so pages firing hundreds of requests can't freeze the app. */
