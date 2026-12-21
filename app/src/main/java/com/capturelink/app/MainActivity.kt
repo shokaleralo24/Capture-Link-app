@@ -85,6 +85,9 @@ class MainActivity : Activity() {
     /** true while the dialog is open only because Cloudflare asked for human verification */
     private var verifyDialog = false
     private var finishScheduled = -1
+    /** When the first playable link of the current capture was found (for the 30 s keep-open window) */
+    private var firstLinkAt = 0L
+    private val keepOpenMs = 30000L
     private var chromeMajor = "131"
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -325,6 +328,30 @@ class MainActivity : Activity() {
     /** Runs at document start inside the page AND every embedded player frame (iframes, cross-origin too). */
     private val frameHook = """(function(){
  if(window.__clHook) return; window.__clHook=1;
+ (function(){ /* Browser-only mute: page sound never plays, the app's own player is not affected */
+   try{ var MP=HTMLMediaElement.prototype;
+     var dm=Object.getOwnPropertyDescriptor(MP,'muted'), dv=Object.getOwnPropertyDescriptor(MP,'volume');
+     if(dm&&dm.set) Object.defineProperty(MP,'muted',{configurable:true,enumerable:dm.enumerable,get:function(){return dm.get.call(this);},set:function(v){ return dm.set.call(this,true);} });
+     if(dv&&dv.set) Object.defineProperty(MP,'volume',{configurable:true,enumerable:dv.enumerable,get:function(){return dv.get.call(this);},set:function(v){ return dv.set.call(this,0);} });
+     var hush=function(el){ try{ if(dm&&dm.set) dm.set.call(el,true); else el.muted=true; if(dv&&dv.set) dv.set.call(el,0); else el.volume=0; el.defaultMuted=true; el.setAttribute('muted',''); }catch(e){} };
+     var op=MP.play; MP.play=function(){ hush(this); return op.apply(this,arguments); };
+     var ol=MP.load; if(ol) MP.load=function(){ hush(this); return ol.apply(this,arguments); };
+     ['play','playing','volumechange','loadedmetadata','canplay'].forEach(function(ev){ document.addEventListener(ev,function(e){ var t=e.target; if(t&&(t.tagName==='VIDEO'||t.tagName==='AUDIO')&&(!t.muted||t.volume>0)) hush(t); },true); });
+     var oa=window.Audio; if(oa){ window.Audio=function(src){ var a=new oa(src); hush(a); return a; }; window.Audio.prototype=oa.prototype; }
+     var sweep=function(){ try{ var ms=document.querySelectorAll('video,audio'); for(var i=0;i<ms.length;i++) if(!ms[i].muted||ms[i].volume>0) hush(ms[i]); }catch(e){} };
+     setInterval(sweep,700);
+     try{ new MutationObserver(sweep).observe(document,{childList:true,subtree:true}); }catch(e){}
+   }catch(e){}
+   try{ [window.AudioContext,window.webkitAudioContext].forEach(function(AC){ if(!AC) return; var P=AC.prototype;
+     var g=Object.getOwnPropertyDescriptor(P,'destination')||(window.BaseAudioContext&&Object.getOwnPropertyDescriptor(window.BaseAudioContext.prototype,'destination'));
+     if(g&&g.get){ var hold=new WeakMap();
+       Object.defineProperty(P,'destination',{configurable:true,get:function(){ var m=hold.get(this); if(m) return m;
+         var real=g.get.call(this); try{ m=this.createGain(); m.gain.value=0; m.connect(real);
+           m.gain.setValueAtTime=function(){ return m.gain; }; m.gain.linearRampToValueAtTime=function(){ return m.gain; };
+           ['maxChannelCount','channelCount'].forEach(function(k){ try{ Object.defineProperty(m,k,{get:function(){return real[k];}}); }catch(e){} });
+           hold.set(this,m); return m; }catch(e){ return real; } } });
+     } }); }catch(e){}
+ })();
  var sent={};
  function post(u,k){ try{ if(!u) return; u=String(u); if(u.indexOf('blob:')===0||u.indexOf('data:')===0) return;
    try{ u=new URL(u, location.href).href; }catch(e){}
@@ -510,7 +537,10 @@ class MainActivity : Activity() {
             dialogTitle = null
             verifyDialog = false
             // If links were already found while the page was open, close the hidden browser now
-            if (captureCount() > 0 && acceptLinks) scheduleFinish(session, 800)
+            if (captureCount() > 0 && acceptLinks) {
+                val left = if (firstLinkAt > 0) keepOpenMs - (System.currentTimeMillis() - firstLinkAt) else 800L
+                scheduleFinish(session, left.coerceAtLeast(800L))
+            }
         }
         browserDialog = d
         d.show()
@@ -532,10 +562,12 @@ class MainActivity : Activity() {
         showBrowserDialog("ওয়েবপেজ — ভিডিও চালু করলে লিংক ধরা পড়বে")
     }
 
-    /** After a link is found, wait a little for related links, then close the hidden browser. */
-    private fun scheduleFinish(forSession: Int, delayMs: Long = 5000) {
-        if (finishScheduled == forSession && delayMs >= 5000) return
+    /** After the first link is found, keep the (muted) hidden browser open for 30 s to catch more links, then close it. */
+    private fun scheduleFinish(forSession: Int, delayMs: Long = keepOpenMs) {
+        if (finishScheduled == forSession && delayMs >= keepOpenMs) return
+        if (finishScheduled != forSession) firstLinkAt = System.currentTimeMillis()
         finishScheduled = forSession
+        if (delayMs >= keepOpenMs) runOnUiThread { status.text = "লিংক পাওয়া গেছে — আরও লিংকের জন্য ৩০ সেকেন্ড খোঁজা চলবে (ব্রাউজার মিউট)" }
         ui.postDelayed({ finishCapture(forSession, false) }, delayMs)
     }
 
@@ -564,6 +596,7 @@ class MainActivity : Activity() {
         session++
         acceptLinks = false
         synchronized(lock) { captured.clear() }
+        firstLinkAt = 0L
         hasManifest = false
         currentTitle = ""
         currentPageUrl = url
