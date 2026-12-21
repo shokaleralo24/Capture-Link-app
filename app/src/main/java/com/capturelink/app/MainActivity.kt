@@ -85,6 +85,8 @@ class MainActivity : Activity() {
     /** true while the dialog is open only because Cloudflare asked for human verification */
     private var verifyDialog = false
     private var finishScheduled = -1
+    /** true when Android WebView can mute this browser itself (only the browser, not the app's player) */
+    private var nativeMute = false
     /** When the first playable link of the current capture was found (for the 30 s keep-open window) */
     private var firstLinkAt = 0L
     private val keepOpenMs = 30000L
@@ -215,6 +217,7 @@ class MainActivity : Activity() {
         wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         applyIdentity(wv)
         wv.addJavascriptInterface(PageScanner(), "CaptureBridge")
+        muteBrowser(wv)
         installFrameHook(wv)
         installServiceWorkerCapture()
         val c = Chrome(); chrome = c; wv.webChromeClient = c
@@ -282,6 +285,11 @@ class MainActivity : Activity() {
             }
             if (!request.isForMainFrame) return false
             val target = baseDomain(uri.host)
+            // A server-side redirect (site moved to another domain / player host) is the site itself, not an ad
+            if (Build.VERSION.SDK_INT >= 24 && request.isRedirect && target.isNotEmpty()) {
+                allowedSite = target
+                return false
+            }
             if (allowedSite.isNotEmpty() && target.isNotEmpty() && target != allowedSite) {
                 runOnUiThread { status.text = "অন্য সাইটে রিডাইরেক্ট আটকানো হয়েছে: ${uri.host}" }
                 return true
@@ -294,6 +302,7 @@ class MainActivity : Activity() {
             if (url.isNullOrBlank() || url == "about:blank") return
             currentPageUrl = url
             acceptLinks = true
+            view?.let { muteBrowser(it) }
             runOnUiThread { status.text = "পেজ লোড হচ্ছে…" }
         }
 
@@ -326,32 +335,13 @@ class MainActivity : Activity() {
 
 
     /** Runs at document start inside the page AND every embedded player frame (iframes, cross-origin too). */
-    private val frameHook = """(function(){
+    private val frameHook: String get() = frameHookSrc.replace("__NATIVE_MUTE__", if (nativeMute) "true" else "false")
+
+    private val frameHookSrc = """(function(){
  if(window.__clHook) return; window.__clHook=1;
- (function(){ /* Browser-only mute: page sound never plays, the app's own player is not affected */
-   try{ var MP=HTMLMediaElement.prototype;
-     var dm=Object.getOwnPropertyDescriptor(MP,'muted'), dv=Object.getOwnPropertyDescriptor(MP,'volume');
-     if(dm&&dm.set) Object.defineProperty(MP,'muted',{configurable:true,enumerable:dm.enumerable,get:function(){return dm.get.call(this);},set:function(v){ return dm.set.call(this,true);} });
-     if(dv&&dv.set) Object.defineProperty(MP,'volume',{configurable:true,enumerable:dv.enumerable,get:function(){return dv.get.call(this);},set:function(v){ return dv.set.call(this,0);} });
-     var hush=function(el){ try{ if(dm&&dm.set) dm.set.call(el,true); else el.muted=true; if(dv&&dv.set) dv.set.call(el,0); else el.volume=0; el.defaultMuted=true; el.setAttribute('muted',''); }catch(e){} };
-     var op=MP.play; MP.play=function(){ hush(this); return op.apply(this,arguments); };
-     var ol=MP.load; if(ol) MP.load=function(){ hush(this); return ol.apply(this,arguments); };
-     ['play','playing','volumechange','loadedmetadata','canplay'].forEach(function(ev){ document.addEventListener(ev,function(e){ var t=e.target; if(t&&(t.tagName==='VIDEO'||t.tagName==='AUDIO')&&(!t.muted||t.volume>0)) hush(t); },true); });
-     var oa=window.Audio; if(oa){ window.Audio=function(src){ var a=new oa(src); hush(a); return a; }; window.Audio.prototype=oa.prototype; }
-     var sweep=function(){ try{ var ms=document.querySelectorAll('video,audio'); for(var i=0;i<ms.length;i++) if(!ms[i].muted||ms[i].volume>0) hush(ms[i]); }catch(e){} };
-     setInterval(sweep,700);
-     try{ new MutationObserver(sweep).observe(document,{childList:true,subtree:true}); }catch(e){}
-   }catch(e){}
-   try{ [window.AudioContext,window.webkitAudioContext].forEach(function(AC){ if(!AC) return; var P=AC.prototype;
-     var g=Object.getOwnPropertyDescriptor(P,'destination')||(window.BaseAudioContext&&Object.getOwnPropertyDescriptor(window.BaseAudioContext.prototype,'destination'));
-     if(g&&g.get){ var hold=new WeakMap();
-       Object.defineProperty(P,'destination',{configurable:true,get:function(){ var m=hold.get(this); if(m) return m;
-         var real=g.get.call(this); try{ m=this.createGain(); m.gain.value=0; m.connect(real);
-           m.gain.setValueAtTime=function(){ return m.gain; }; m.gain.linearRampToValueAtTime=function(){ return m.gain; };
-           ['maxChannelCount','channelCount'].forEach(function(k){ try{ Object.defineProperty(m,k,{get:function(){return real[k];}}); }catch(e){} });
-           hold.set(this,m); return m; }catch(e){ return real; } } });
-     } }); }catch(e){}
- })();
+ if(!__NATIVE_MUTE__){ var hush=function(t){ try{ if(t&&(t.tagName==='VIDEO'||t.tagName==='AUDIO')){ t.muted=true; } }catch(e){} };
+   ['play','playing','volumechange','loadedmetadata'].forEach(function(ev){ document.addEventListener(ev,function(e){ if(e.target&&!e.target.muted) hush(e.target); },true); });
+   setInterval(function(){ try{ var ms=document.querySelectorAll('video,audio'); for(var i=0;i<ms.length;i++) if(!ms[i].muted) hush(ms[i]); }catch(e){} },1000); }
  var sent={};
  function post(u,k){ try{ if(!u) return; u=String(u); if(u.indexOf('blob:')===0||u.indexOf('data:')===0) return;
    try{ u=new URL(u, location.href).href; }catch(e){}
@@ -370,7 +360,7 @@ class MainActivity : Activity() {
  try{ var of=window.fetch; if(of) window.fetch=function(){ var a=arguments,req=a[0],u=(req&&req.url)?req.url:req;
    var pr=of.apply(this,a); try{ pr.then(function(res){ try{ var ct=res.headers.get('content-type')||'', ru=res.url||u;
      if(kindOf(ct)) post(ru,kindOf(ct)); else if(RX.test(String(ru))) post(ru,'');
-     else if(/text|octet|json|^$/.test(ct)&&!/json/.test(ct)){ res.clone().text().then(function(b){check(ru,'',b);}).catch(function(){}); }
+     else if((/^text\/plain|^$/.test(ct))&&!/\.(ts|m4s|aac|jpg|png|webp|gif|js|css|woff2?)(\?|$)/i.test(String(ru))){ res.clone().text().then(function(b){check(ru,'',b);}).catch(function(){}); }
    }catch(e){} }).catch(function(){}); }catch(e){} return pr; }; }catch(e){}
  try{ var X=XMLHttpRequest.prototype,oo=X.open,os=X.send;
    X.open=function(m,u){ this.__clu=u; return oo.apply(this,arguments); };
@@ -415,6 +405,13 @@ class MainActivity : Activity() {
                 })
             }
         } catch (_: Throwable) {}
+    }
+
+    /** Mute only this browser. The app's own video player and the phone volume are not touched. */
+    private fun muteBrowser(wv: WebView) {
+        nativeMute = try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) { WebViewCompat.setAudioMuted(wv, true); true } else false
+        } catch (_: Throwable) { false }
     }
 
     private fun installFrameHook(wv: WebView) {

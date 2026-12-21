@@ -31,7 +31,7 @@ dependencies {
     implementation("androidx.media3:media3-effect:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.webkit:webkit:1.13.0")
+    implementation("androidx.webkit:webkit:1.18.0")
     // FFmpeg audio decoder (AC-3, E-AC3, DTS, TrueHD ...) prebuilt for this Media3 version
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 }
