@@ -92,6 +92,7 @@ public class PlayerActivity extends Activity {
     public static final String EXTRA_LINK = "link";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_USER_AGENT = "user_agent";
+    public static final String EXTRA_USE_COOKIES = "use_cookies";
 
     private static final int ZONE_SCREEN_BRIGHTNESS = 0;
     private static final int ZONE_VIDEO_BRIGHTNESS = 1;
@@ -135,6 +136,8 @@ public class PlayerActivity extends Activity {
     private String rawLink = "";
     private String title = "";
     private String webUserAgent = "";
+    private boolean useBrowserCookies = false;
+    private PlayerCookieJar cookieJar;
     private StreamConfig currentConfig;
 
     // gestures
@@ -203,6 +206,12 @@ public class PlayerActivity extends Activity {
         if (title == null) title = "";
         webUserAgent = i.getStringExtra(EXTRA_USER_AGENT);
         if (webUserAgent == null) webUserAgent = "";
+        useBrowserCookies = i.getBooleanExtra(EXTRA_USE_COOKIES, false);
+    }
+
+    /** Remove every cookie the player is holding (called when playback ends or the player closes). */
+    private void wipeCookies() {
+        if (cookieJar != null) { cookieJar.wipe(); cookieJar = null; }
     }
 
     // ==========================================
@@ -1035,7 +1044,11 @@ public class PlayerActivity extends Activity {
     private void togglePlayPause() {
         if (player == null) return;
         if (player.isPlaying()) player.pause(); else {
-            if (player.getPlaybackState() == Player.STATE_ENDED) player.seekTo(0);
+            if (player.getPlaybackState() == Player.STATE_ENDED) {
+                // Cookies were erased when playback ended: start again with a fresh cookie session
+                if (cookieJar == null) { playLink(); return; }
+                player.seekTo(0);
+            }
             if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
             player.play();
         }
@@ -1133,7 +1146,7 @@ public class PlayerActivity extends Activity {
                     else if (state == Player.STATE_READY) {
                         setStatus("Playing / Ready");
                         try { initOrUpdateLoudnessEnhancer(player.getAudioSessionId()); } catch (Exception ignored) {}
-                    } else if (state == Player.STATE_ENDED) setStatus("Playback ended");
+                    } else if (state == Player.STATE_ENDED) { setStatus("Playback ended"); wipeCookies(); }
                     updatePlayPauseButton();
                 }
 
@@ -1175,7 +1188,13 @@ public class PlayerActivity extends Activity {
             player.stop();
             player.clearMediaItems();
 
+            // Fresh cookie session for this video; the previous one is erased first
+            wipeCookies();
+            boolean manualCookie = false;
+            for (String k : config.headers.keySet()) if ("cookie".equalsIgnoreCase(k)) manualCookie = true;
+            cookieJar = new PlayerCookieJar(useBrowserCookies && !manualCookie);
             OkHttpClient client = new OkHttpClient.Builder()
+                    .cookieJar(cookieJar)
                     .connectTimeout(15000, TimeUnit.MILLISECONDS)
                     .readTimeout(15000, TimeUnit.MILLISECONDS)
                     .followRedirects(true)
@@ -1696,6 +1715,7 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        wipeCookies();
         releaseLoudnessEnhancer();
         if (player != null) {
             try { playerView.setPlayer(null); player.release(); } catch (Throwable ignored) {}

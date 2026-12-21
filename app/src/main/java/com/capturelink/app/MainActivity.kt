@@ -732,6 +732,7 @@ class MainActivity : Activity() {
             putExtra(PlayerActivity.EXTRA_LINK, link)
             putExtra(PlayerActivity.EXTRA_TITLE, title)
             putExtra(PlayerActivity.EXTRA_USER_AGENT, webUserAgent)
+            putExtra(PlayerActivity.EXTRA_USE_COOKIES, true)
         })
     }
 
