@@ -25,6 +25,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -241,6 +242,17 @@ class MainActivity : Activity() {
         override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
             runOnUiThread { status.text = "পপ-আপ বিজ্ঞাপন আটকানো হয়েছে" }
             return false
+        }
+
+        /** Let a site's own player use DRM (Widevine / EME), like Chrome does. Only protected-media is granted; camera/mic stay denied. */
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            if (request == null) return
+            val drm = request.resources.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
+            runOnUiThread {
+                try {
+                    if (drm.isNotEmpty()) request.grant(drm.toTypedArray()) else request.deny()
+                } catch (_: Exception) { }
+            }
         }
 
         override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
