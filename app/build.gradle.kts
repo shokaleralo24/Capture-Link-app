@@ -11,8 +11,8 @@ android {
         applicationId = "com.capturelink.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
 
     compileOptions {
@@ -32,6 +32,8 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.18.0")
+    implementation("androidx.recyclerview:recyclerview:1.4.0")
+    implementation("com.github.bumptech.glide:glide:4.16.0")
     // FFmpeg audio decoder (AC-3, E-AC3, DTS, TrueHD ...) prebuilt for this Media3 version
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 }

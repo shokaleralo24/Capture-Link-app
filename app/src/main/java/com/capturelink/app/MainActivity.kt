@@ -92,6 +92,10 @@ class MainActivity : Activity() {
     private var firstLinkAt = 0L
     private val keepOpenMs = 30000L
     private var chromeMajor = "131"
+    private lateinit var library: LibraryPanel
+    private lateinit var tabLibrary: TextView
+    private lateinit var tabLinks: TextView
+    private lateinit var linksSection: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -186,13 +190,63 @@ class MainActivity : Activity() {
         root.addView(captureButton, matchWrap())
         root.addView(optionsRow, matchWrap())
         root.addView(status)
-        root.addView(linksHeader, matchWrap())
-        root.addView(linkScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        // Lower area: "আমার লিস্ট" (movie lists / M3U playlists) or the captured links
+        library = LibraryPanel(this) { link, title -> putLinkInBox(link, title) }
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        tabLibrary = makeTab("📚 আমার লিস্ট") { showTab(true) }
+        tabLinks = makeTab("🎯 ধরা পড়া লিংক") { showTab(false) }
+        tabs.addView(tabLibrary, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        tabs.addView(tabLinks, LinearLayout.LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(4) })
+        linksSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        linksSection.addView(linksHeader, matchWrap())
+        linksSection.addView(linkScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        val lower = FrameLayout(this)
+        lower.addView(library.panel, FrameLayout.LayoutParams(-1, -1))
+        lower.addView(linksSection, FrameLayout.LayoutParams(-1, -1))
+        root.addView(tabs, matchWrap())
+        root.addView(lower, LinearLayout.LayoutParams(-1, 0, 1f))
+        showTab(true)
         // Browser is attached (so pages and players really run) but hidden behind the app screen
         val screen = FrameLayout(this)
         screen.addView(webHolder, FrameLayout.LayoutParams(-1, -1))
         screen.addView(root, FrameLayout.LayoutParams(-1, -1))
+        screen.addView(library.overlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(screen)
+    }
+
+    private fun makeTab(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 13f
+        gravity = Gravity.CENTER
+        setTypeface(null, Typeface.BOLD)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        isClickable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun showTab(libraryTab: Boolean) {
+        library.panel.visibility = if (libraryTab) View.VISIBLE else View.GONE
+        linksSection.visibility = if (libraryTab) View.GONE else View.VISIBLE
+        listOf(tabLibrary to libraryTab, tabLinks to !libraryTab).forEach { (t, on) ->
+            t.setTextColor(if (on) Color.WHITE else Color.rgb(16, 35, 63))
+            t.background = GradientDrawable().apply {
+                setColor(if (on) Color.rgb(16, 35, 63) else Color.WHITE)
+                cornerRadius = dp(9).toFloat()
+                setStroke(dp(1), Color.rgb(16, 35, 63))
+            }
+        }
+    }
+
+    /** An item picked from "আমার লিস্ট": its link goes into the capture URL box. */
+    private fun putLinkInBox(link: String, title: String) {
+        addressInput.setText(link)
+        addressInput.setSelection(addressInput.text.length)
+        status.text = "লিংক বক্সে বসানো হয়েছে: $title"
+        toast("লিংক বক্সে বসানো হয়েছে")
     }
 
     private fun createWebView() {
@@ -611,6 +665,7 @@ class MainActivity : Activity() {
         currentPageUrl = url
         allowedSite = baseDomain(host)
         refreshLinkButtons()
+        showTab(false)
         status.text = "নতুন করে ক্যাপচার শুরু হচ্ছে…"
         addressInput.setText(url)
         val wv = webView ?: run { createWebView(); webView!! }
@@ -719,6 +774,7 @@ class MainActivity : Activity() {
     private fun refreshLinkButtons() {
         val items = synchronized(lock) { captured.values.toList() }
         linkList.removeAllViews()
+        tabLinks.text = if (items.isEmpty()) "🎯 ধরা পড়া লিংক" else "🎯 ধরা পড়া লিংক (${items.size})"
         if (items.isEmpty()) { linkList.addView(emptyText); return }
         items.forEachIndexed { index, item ->
             linkList.addView(makeLinkButton(index + 1, item), LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -811,6 +867,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (fullscreenView != null) { chrome?.onHideCustomView(); return }
+        if (library.handleBack()) return
         val wv = webView
         if (wv != null && wv.canGoBack()) wv.goBack() else super.onBackPressed()
     }
