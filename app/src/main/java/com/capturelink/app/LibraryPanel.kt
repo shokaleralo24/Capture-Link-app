@@ -49,7 +49,7 @@ import java.util.concurrent.TimeUnit
  * "আমার লিস্ট": the user's own movie lists (JSON) and M3U playlists.
  * Movies look like the RasVibe Movie section (list view + options popup),
  * channels look like the RasVibe Playlist page (category bar + 4-column round-logo grid).
- * Picking an item only hands its link back to the app (it goes into the capture URL box).
+ * Picking an item hands its link to the app, which opens it in the player.
  */
 class LibraryPanel(
     private val act: Activity,
@@ -63,6 +63,7 @@ class LibraryPanel(
     private companion object {
         const val TYPE_MOVIE = "movie"
         const val TYPE_M3U = "m3u"
+        const val TYPE_AUTO = "auto"
         const val DEFAULT_MOVIES = "https://raw.githubusercontent.com/app501733661143-netizen/MLSBD/refs/heads/main/movies.json"
 
         // RasVibe Home UI (movie section) colours
@@ -143,32 +144,20 @@ class LibraryPanel(
             setPadding(dp(10), dp(10), dp(10), dp(6))
             background = rounded(PL_BG, 12)
         }
-        val head = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        head.addView(TextView(act).apply {
+        panel.addView(TextView(act).apply {
             text = "আমার লিস্ট"
             textSize = 15f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(TextView(act).apply {
-            text = "＋ যোগ করুন"
-            textSize = 12f
-            setTextColor(GREEN)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = rounded(PL_CARD, 10, GREEN, 2)
-            isClickable = true
-            setOnClickListener { editSource(null) }
         })
-        panel.addView(head)
         panel.addView(TextView(act).apply {
             text = "চাপলে খুলবে • ধরে রাখলে এডিট/মুছুন"
             textSize = 10f
             setTextColor(Color.parseColor("#8b949e"))
-            setPadding(0, dp(4), 0, dp(6))
+            setPadding(0, dp(2), 0, dp(8))
         })
         emptySources = TextView(act).apply {
-            text = "এখনো কোনো লিস্ট নেই।\n＋ যোগ করুন চেপে মুভি লিস্ট (JSON) বা M3U প্লেলিস্টের লিংক দিন।"
+            text = "এখনো কোনো লিস্ট নেই।\nনিচের ＋ Add List চেপে মুভি লিস্ট বা M3U প্লেলিস্টের লিংক দিন।"
             textSize = 12f
             setTextColor(Color.parseColor("#8b949e"))
             gravity = Gravity.CENTER
@@ -176,6 +165,17 @@ class LibraryPanel(
         }
         sourceGrid = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
         panel.addView(ScrollView(act).apply { addView(sourceGrid) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        panel.addView(TextView(act).apply {
+            text = "＋  Add List"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+            background = pressable(Color.parseColor("#0f5132"), Color.parseColor("#13704a"), 10, GREEN)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { editSource(null) }
+        }, LinearLayout.LayoutParams(-1, dp(46)).apply { topMargin = dp(8) })
         renderSources()
 
         // ---------- full-screen browser ----------
@@ -288,7 +288,7 @@ class LibraryPanel(
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                sources.add(Source(o.optString("name"), o.optString("url"), o.optString("type", TYPE_MOVIE), o.optString("logo")))
+                sources.add(Source(o.optString("name"), o.optString("url"), o.optString("type", TYPE_AUTO), o.optString("logo")))
             }
         } catch (_: Exception) { }
     }
@@ -304,27 +304,19 @@ class LibraryPanel(
     private fun renderSources() {
         sourceGrid.removeAllViews()
         if (sources.isEmpty()) { sourceGrid.addView(emptySources); return }
-        var row: LinearLayout? = null
-        sources.forEachIndexed { i, s ->
-            if (i % 2 == 0) {
-                row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
-                sourceGrid.addView(row, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
-            }
-            row!!.addView(sourceCard(s), LinearLayout.LayoutParams(0, dp(56), 1f).apply {
-                if (i % 2 == 0) rightMargin = dp(4) else leftMargin = dp(4)
-            })
+        sources.forEach { src ->
+            sourceGrid.addView(sourceCard(src), LinearLayout.LayoutParams(-1, dp(62)).apply { bottomMargin = dp(8) })
         }
-        if (sources.size % 2 == 1) row?.addView(View(act), LinearLayout.LayoutParams(0, dp(56), 1f).apply { leftMargin = dp(4) })
     }
 
     /** Same look as the playlist cards on RasVibe Home (cat-card). */
     private fun sourceCard(s: Source): View {
-        val accent = if (s.type == TYPE_M3U) GREEN else SKY
+        val accent = when (s.type) { TYPE_M3U -> GREEN; TYPE_MOVIE -> SKY; else -> PL_ACTIVE }
         val card = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = rounded(PL_CARD, 15, accent, 2)
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            background = pressable(PL_CARD, PL_BORDER, 12, accent)
             isClickable = true
             isFocusable = true
             setOnClickListener { open(s) }
@@ -341,28 +333,31 @@ class LibraryPanel(
             Glide.with(act.applicationContext).load(cleanImg(s.logo)).diskCacheStrategy(DiskCacheStrategy.ALL).into(iv)
         } else {
             icon.addView(TextView(act).apply {
-                text = if (s.type == TYPE_M3U) "📺" else "🎬"
-                textSize = 15f
+                text = when (s.type) { TYPE_M3U -> "📺"; TYPE_MOVIE -> "🎬"; else -> "📃" }
+                textSize = 18f
                 gravity = Gravity.CENTER
             }, FrameLayout.LayoutParams(-1, -1))
         }
-        card.addView(icon, LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(8) })
+        card.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply { rightMargin = dp(12) })
         val texts = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(act).apply {
             text = s.name
-            textSize = 12f
+            textSize = 14f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
         texts.addView(TextView(act).apply {
-            text = if (s.type == TYPE_M3U) "M3U প্লেলিস্ট" else "মুভি লিস্ট"
-            textSize = 9f
+            text = when (s.type) { TYPE_M3U -> "M3U প্লেলিস্ট"; TYPE_MOVIE -> "মুভি লিস্ট"; else -> "লিস্ট" } +
+                "  •  " + (android.net.Uri.parse(s.url).host ?: s.url)
+            textSize = 10f
             setTextColor(accent)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
         card.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(TextView(act).apply { text = "›"; textSize = 24f; setTextColor(MUTED) })
         return card
     }
 
@@ -385,20 +380,20 @@ class LibraryPanel(
 
     private fun editSource(old: Source?) {
         val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
-        val group = RadioGroup(act).apply { orientation = RadioGroup.HORIZONTAL }
-        val rMovie = RadioButton(act).apply { text = "মুভি লিস্ট (JSON)"; id = View.generateViewId() }
-        val rM3u = RadioButton(act).apply { text = "M3U প্লেলিস্ট"; id = View.generateViewId() }
-        group.addView(rMovie); group.addView(rM3u)
-        group.check(if (old?.type == TYPE_M3U) rM3u.id else rMovie.id)
         fun field(h: String, v: String) = EditText(act).apply {
             hint = h; setText(v); isSingleLine = true; textSize = 14f
         }
-        val name = field("নাম (যেমন: My Movies)", old?.name ?: "")
-        val url = field("লিংক (https://…)", old?.url ?: "").apply { inputType = InputType.TYPE_TEXT_VARIATION_URI }
-        val logo = field("লোগো ছবির লিংক (ঐচ্ছিক)", old?.logo ?: "").apply { inputType = InputType.TYPE_TEXT_VARIATION_URI }
-        box.addView(group); box.addView(name); box.addView(url); box.addView(logo)
+        val name = field("Title (যেমন: My Movies)", old?.name ?: "")
+        val url = field("URL (https://…)", old?.url ?: "").apply { inputType = InputType.TYPE_TEXT_VARIATION_URI }
+        box.addView(name); box.addView(url)
+        box.addView(TextView(act).apply {
+            text = "মুভি লিস্ট (JSON) নাকি M3U প্লেলিস্ট — অ্যাপ নিজেই বুঝে নেবে"
+            textSize = 11f
+            setTextColor(Color.GRAY)
+            setPadding(dp(4), dp(6), 0, 0)
+        })
         val dlg = AlertDialog.Builder(act)
-            .setTitle(if (old == null) "নতুন লিস্ট যোগ করুন" else "লিস্ট এডিট করুন")
+            .setTitle(if (old == null) "Add List" else "Edit List")
             .setView(box)
             .setPositiveButton("সংরক্ষণ", null)
             .setNegativeButton("বাতিল", null)
@@ -407,14 +402,14 @@ class LibraryPanel(
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val u = url.text.toString().trim()
                 if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) {
-                    toast("সঠিক লিংক দিন (http/https)"); return@setOnClickListener
+                    toast("সঠিক URL দিন (http/https)"); return@setOnClickListener
                 }
-                val type = if (group.checkedRadioButtonId == rM3u.id) TYPE_M3U else TYPE_MOVIE
                 val n = name.text.toString().trim().ifEmpty { android.net.Uri.parse(u).host ?: "My List" }
-                val s = Source(n, u, type, logo.text.toString().trim())
+                val sameUrl = old != null && old.url == u
+                val s = Source(n, u, if (sameUrl) old!!.type else TYPE_AUTO, old?.logo ?: "")
                 val idx = if (old == null) -1 else sources.indexOf(old)
                 if (idx >= 0) sources[idx] = s else sources.add(s)
-                if (old != null && old.url != u) cacheFile(old.url).delete()
+                if (old != null && !sameUrl) cacheFile(old.url).delete()
                 saveSources(); renderSources()
                 dlg.dismiss()
             }
@@ -486,6 +481,16 @@ class LibraryPanel(
         val m3u = t.startsWith("#EXTM3U") || t.contains("#EXTINF") ||
             (s.type == TYPE_M3U && !t.startsWith("[") && !t.startsWith("{"))
         showingM3u = m3u
+        val detected = if (m3u) TYPE_M3U else TYPE_MOVIE
+        if (s.type != detected) {
+            val idx = sources.indexOfFirst { it.url == s.url && it.name == s.name }
+            if (idx >= 0) {
+                val upd = s.copy(type = detected)
+                sources[idx] = upd
+                if (current === s) current = upd
+                saveSources(); renderSources()
+            }
+        }
         if (m3u) {
             allChannels = parseM3u(t)
             allMovies = emptyList()
@@ -498,7 +503,7 @@ class LibraryPanel(
             allMovies = try { parseMovies(t) } catch (_: Exception) { emptyList() }
             allChannels = emptyList()
             catScroll.visibility = View.GONE
-            recycler.layoutManager = LinearLayoutManager(act)
+            recycler.layoutManager = GridLayoutManager(act, movieColumns())
             recycler.adapter = movieAdapter
             overlay.setBackgroundColor(BG)
         }
@@ -605,7 +610,11 @@ class LibraryPanel(
         return res
     }
 
-    private fun cleanLink(u: String) = u.replace(Regex("<\\s*capture\\s*>", RegexOption.IGNORE_CASE), "").trim()
+    /** Link without stray spaces; a <Capture> marker is kept (moved to the end) so the player captures it. */
+    private fun cleanLink(u: String): String {
+        val bare = CaptureEngine.stripCaptureMark(u)
+        return if (CaptureEngine.hasCaptureMark(u)) "$bare<Capture>" else bare
+    }
     private fun isHttp(u: String) = u.startsWith("http://", true) || u.startsWith("https://", true)
     private fun cleanImg(u: String) = u.substringBefore('|').trim()
 
@@ -643,25 +652,30 @@ class LibraryPanel(
 
     // ================= movie list (RasVibe list view) =================
 
-    private inner class MovieHolder(val root: LinearLayout, val poster: ImageView, val chip: TextView,
-                                    val title: TextView, val desc: TextView, val date: TextView) : RecyclerView.ViewHolder(root)
+    private fun movieColumns(): Int {
+        val w = act.resources.configuration.screenWidthDp
+        return if (w < 600) 3 else maxOf(3, w / 130)
+    }
 
+    private inner class MovieHolder(val root: LinearLayout, val poster: ImageView, val chip: TextView,
+                                    val title: TextView, val date: TextView) : RecyclerView.ViewHolder(root)
+
+    /** RasVibe movie card: tall poster with an options chip, title and date below; 3 cards per row. */
     private inner class MovieAdapter : RecyclerView.Adapter<MovieHolder>() {
         var items: List<Movie> = emptyList()
         override fun getItemCount() = items.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): MovieHolder {
-            val row = LinearLayout(act).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+            val card = LinearLayout(act).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(4), dp(4), dp(4), dp(6))
                 background = pressable(CARD, OPTION_BG, 8, CARD_BORDER)
                 isClickable = true
                 isFocusable = true
-                layoutParams = RecyclerView.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+                layoutParams = RecyclerView.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
             }
-            val box = FrameLayout(act).apply {
-                background = rounded(POSTER_BG, 6, CHIP_BORDER, 1)
+            val box = RatioFrame(act, 1.45f).apply {
+                background = rounded(POSTER_BG, 6)
                 outlineProvider = ViewOutlineProvider.BACKGROUND
                 clipToOutline = true
             }
@@ -675,38 +689,33 @@ class LibraryPanel(
                 setPadding(dp(6), 0, dp(6), 0)
                 background = rounded(CHIP_BG, 11, CHIP_BORDER, 1)
             }
-            box.addView(chip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(20), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(4) })
-            row.addView(box, LinearLayout.LayoutParams(dp(75), dp(72)))
-            val info = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+            box.addView(chip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(20), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(5) })
+            card.addView(box, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
             val title = TextView(act).apply {
-                textSize = 12f
+                textSize = 10.5f
                 setTextColor(TEXT)
                 setTypeface(null, Typeface.BOLD)
                 maxLines = 2
+                minLines = 2
                 ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(2), dp(5), dp(2), 0)
             }
-            val desc = TextView(act).apply {
-                textSize = 9.5f
-                setTextColor(DESC)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(2), 0, 0)
+            val date = TextView(act).apply {
+                textSize = 8.5f; setTextColor(MUTED); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(2), dp(2), dp(2), 0)
             }
-            val date = TextView(act).apply { textSize = 8.5f; setTextColor(MUTED); setPadding(0, dp(2), 0, 0) }
-            info.addView(title); info.addView(desc); info.addView(date)
-            row.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(12) })
-            return MovieHolder(row, img, chip, title, desc, date)
+            card.addView(title); card.addView(date)
+            return MovieHolder(card, img, chip, title, date)
         }
 
         override fun onBindViewHolder(h: MovieHolder, position: Int) {
             val m = items[position]
             h.title.text = m.title
-            h.desc.text = m.details.replace('\n', ' ').replace(Regex("\\s+"), " ")
             h.date.text = m.date.ifEmpty { "Popular" }
-            h.chip.text = if (m.links.size > 1) "${m.links.size} OPTIONS" else "i"
+            h.chip.text = if (m.links.size > 1) "${m.links.size} OPTIONS" else "DETAILS"
             h.chip.setOnClickListener { showMovie(m) }
             h.root.setOnClickListener {
-                // Single link goes straight to the box; several links open the options popup
+                // Single link plays straight away; several links open the options popup
                 if (m.links.size == 1) pick(m.links[0].url, m.title) else showMovie(m)
             }
             loadImage(h.poster, m.img, false)
@@ -790,7 +799,7 @@ class LibraryPanel(
             }
             b.addView(TextView(act).apply { text = link.label; textSize = 10.5f; setTextColor(Color.WHITE) },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            b.addView(TextView(act).apply { text = "SELECT ▶"; textSize = 10f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) })
+            b.addView(TextView(act).apply { text = "PLAY ▶"; textSize = 10f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) })
             content.addView(b, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
         }
         val scroll = MaxHeightScroll(act, (screenH * 0.85).toInt() - dp(60)).apply { isNestedScrollingEnabled = true; addView(content) }
@@ -859,7 +868,7 @@ class LibraryPanel(
 
     private fun pick(link: String, title: String) {
         if (link.isBlank()) { toast("এই আইটেমে কোনো লিংক নেই"); return }
-        close()
+        hideKeyboard()
         onPick(link, title)
     }
 
@@ -893,6 +902,14 @@ class LibraryPanel(
 
     private fun dp(v: Int) = (v * act.resources.displayMetrics.density).toInt()
     private fun toast(m: String) = Toast.makeText(act, m, Toast.LENGTH_SHORT).show()
+
+    /** Keeps height = width × ratio (poster shape). */
+    private class RatioFrame(ctx: Context, private val ratio: Float) : FrameLayout(ctx) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val w = View.MeasureSpec.getSize(widthMeasureSpec)
+            super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec((w * ratio).toInt(), View.MeasureSpec.EXACTLY))
+        }
+    }
 
     private class MaxHeightScroll(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

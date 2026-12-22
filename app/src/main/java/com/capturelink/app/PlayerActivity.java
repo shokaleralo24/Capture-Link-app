@@ -33,6 +33,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -123,6 +124,21 @@ public class PlayerActivity extends Activity {
     private FrameLayout gestureHudCard;
     private TextView gestureHudIcon, gestureHudText;
     private ProgressBar gestureHudProgress;
+    private ProgressBar gestureHudSpinner;
+
+    // <Capture> links: the hidden capture browser runs inside the player
+    private CaptureEngine captureEngine;
+    private FrameLayout captureHolder;
+    private boolean captureMode = false;
+    private boolean capturing = false;
+    private String capturePageUrl = "";
+    private String lastCaptureText = "";
+    private HorizontalScrollView captureLinksScroll;
+    private LinearLayout captureLinksRow;
+    private TextView captureBrowserButton;
+    private List<CaptureEngine.Captured> capturedLinks = new ArrayList<>();
+    private final java.util.Set<String> triedCaptured = new java.util.HashSet<>();
+    private String activeCapturedUrl = "";
 
     private boolean fullscreen = false;
     private boolean isScreenLocked = false;
@@ -162,7 +178,10 @@ public class PlayerActivity extends Activity {
     private boolean videoBrightnessUnsupported = false, videoEffectsRetried = false;
 
     private final Runnable autoHideRunnable = this::hideControls;
-    private final Runnable hideGestureHudRunnable = () -> { if (gestureHudCard != null) gestureHudCard.setVisibility(View.GONE); };
+    private final Runnable hideGestureHudRunnable = () -> {
+        if (gestureHudCard == null) return;
+        if (capturing) showCaptureHud(null); else gestureHudCard.setVisibility(View.GONE);
+    };
     private final Runnable hideLockButtonRunnable = () -> { if (lockButtonCard != null) lockButtonCard.setVisibility(View.GONE); };
     private final Runnable progressRunnable = new Runnable() {
         @Override public void run() {
@@ -186,7 +205,7 @@ public class PlayerActivity extends Activity {
         initGestureDetectors();
         buildScreen();
         initializePlayer();
-        playLink();
+        startOrPlay();
         handler.post(progressRunnable);
     }
 
@@ -196,7 +215,7 @@ public class PlayerActivity extends Activity {
         setIntent(intent);
         readIntent(intent);
         updateInfoPanel();
-        playLink();
+        startOrPlay();
     }
 
     private void readIntent(Intent i) {
@@ -206,7 +225,9 @@ public class PlayerActivity extends Activity {
         if (title == null) title = "";
         webUserAgent = i.getStringExtra(EXTRA_USER_AGENT);
         if (webUserAgent == null) webUserAgent = "";
-        useBrowserCookies = i.getBooleanExtra(EXTRA_USE_COOKIES, false);
+        useBrowserCookies = i.getBooleanExtra(EXTRA_USE_COOKIES, true);
+        captureMode = CaptureEngine.hasCaptureMark(rawLink);
+        capturePageUrl = captureMode ? CaptureEngine.stripCaptureMark(rawLink) : "";
     }
 
     /** Remove every cookie the player is holding (called when playback ends or the player closes). */
@@ -252,7 +273,12 @@ public class PlayerActivity extends Activity {
         buildInfoPanel();
         rootLayout.addView(infoPanel, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        setContentView(rootLayout);
+        // The capture browser is attached (so pages really run) but hidden behind the player screen
+        FrameLayout screen = new FrameLayout(this);
+        captureHolder = new FrameLayout(this);
+        screen.addView(captureHolder, new FrameLayout.LayoutParams(-1, -1));
+        screen.addView(rootLayout, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(screen);
         updateControllerLayoutSizes(false);
         showControls();
     }
@@ -269,6 +295,16 @@ public class PlayerActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(14), dp(14), dp(14), dp(14));
         infoPanel.addView(box);
+
+        captureLinksRow = new LinearLayout(this);
+        captureLinksRow.setOrientation(LinearLayout.HORIZONTAL);
+        captureLinksScroll = new HorizontalScrollView(this);
+        captureLinksScroll.setHorizontalScrollBarEnabled(false);
+        captureLinksScroll.addView(captureLinksRow);
+        captureLinksScroll.setVisibility(View.GONE);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.bottomMargin = dp(10);
+        box.addView(captureLinksScroll, clp);
 
         statusText = new TextView(this);
         statusText.setTextColor(Color.LTGRAY);
@@ -303,6 +339,13 @@ public class PlayerActivity extends Activity {
         c1.rightMargin = dp(8);
         row.addView(copy, c1);
 
+        captureBrowserButton = makeActionButton("ব্রাউজার দেখুন", false);
+        captureBrowserButton.setOnClickListener(v -> { if (captureEngine != null) captureEngine.showBrowser(); });
+        LinearLayout.LayoutParams cb = new LinearLayout.LayoutParams(0, -1, 1f);
+        cb.rightMargin = dp(8);
+        captureBrowserButton.setVisibility(View.GONE);
+        row.addView(captureBrowserButton, cb);
+
         TextView close = makeActionButton("ফিরে যান", false);
         close.setOnClickListener(v -> finish());
         row.addView(close, new LinearLayout.LayoutParams(0, -1, 1f));
@@ -314,8 +357,9 @@ public class PlayerActivity extends Activity {
         if (infoPanel == null) return;
         View v = infoPanel.findViewWithTag("link");
         if (v instanceof TextView) {
-            StreamConfig cfg = parseStreamInput(rawLink);
+            StreamConfig cfg = parseStreamInput(captureMode && capturing ? capturePageUrl : rawLink);
             StringBuilder sb = new StringBuilder();
+            if (captureMode) sb.append("Capture page:\n").append(capturePageUrl).append("\n\n");
             sb.append("Video URL:\n").append(cfg.url);
             String ref = cfg.headers.get("Referer");
             sb.append("\n\nReferer:\n").append(ref == null || ref.isEmpty() ? "(নেই)" : ref);
@@ -575,6 +619,12 @@ public class PlayerActivity extends Activity {
         gestureHudIcon.setGravity(Gravity.CENTER);
         content.addView(gestureHudIcon, new LinearLayout.LayoutParams(-2, -2));
 
+        gestureHudSpinner = new ProgressBar(this);
+        gestureHudSpinner.setIndeterminate(true);
+        gestureHudSpinner.setIndeterminateTintList(ColorStateList.valueOf(Color.rgb(85, 194, 255)));
+        gestureHudSpinner.setVisibility(View.GONE);
+        content.addView(gestureHudSpinner, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
         gestureHudText = new TextView(this);
         gestureHudText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         gestureHudText.setTextColor(Color.WHITE);
@@ -600,6 +650,8 @@ public class PlayerActivity extends Activity {
     private void showGestureHud(String icon, String text, int progress) {
         if (gestureHudCard == null || isInPip()) return;
         handler.removeCallbacks(hideGestureHudRunnable);
+        gestureHudSpinner.setVisibility(View.GONE);
+        gestureHudIcon.setVisibility(View.VISIBLE);
         gestureHudIcon.setText(icon);
         gestureHudText.setText(text);
         if (progress >= 0) {
@@ -622,14 +674,30 @@ public class PlayerActivity extends Activity {
     private void showErrorHud(String text) {
         if (gestureHudCard == null || isInPip()) return;
         handler.removeCallbacks(hideGestureHudRunnable);
+        gestureHudSpinner.setVisibility(View.GONE);
+        gestureHudIcon.setVisibility(View.VISIBLE);
         gestureHudIcon.setText("⚠️");
         gestureHudText.setText(text);
         gestureHudProgress.setVisibility(View.GONE);
+        gestureHudCard.setAlpha(1f);
+        gestureHudCard.setVisibility(View.VISIBLE);
+    }
+
+    /** "Capturing…" with a loading spinner in the centre notice; stays until the link is captured. */
+    private void showCaptureHud(String detail) {
+        if (detail != null) lastCaptureText = detail;
+        if (gestureHudCard == null || !capturing || isInPip()) return;
+        handler.removeCallbacks(hideGestureHudRunnable);
+        gestureHudIcon.setVisibility(View.GONE);
+        gestureHudSpinner.setVisibility(View.VISIBLE);
+        gestureHudProgress.setVisibility(View.GONE);
+        gestureHudText.setText(lastCaptureText.isEmpty() ? "Capturing…" : "Capturing…\n" + lastCaptureText);
+        gestureHudCard.setAlpha(1f);
         gestureHudCard.setVisibility(View.VISIBLE);
     }
 
     private void hideErrorHud() {
-        if (gestureHudCard == null) return;
+        if (gestureHudCard == null || capturing) return;
         handler.removeCallbacks(hideGestureHudRunnable);
         gestureHudCard.setVisibility(View.GONE);
     }
@@ -1162,6 +1230,7 @@ public class PlayerActivity extends Activity {
 
                 @Override public void onPlayerError(PlaybackException error) {
                     if (handleVideoEffectError(error)) return;
+                    if (tryNextCaptured()) return;
                     bufferingProgress.setVisibility(View.GONE);
                     setStatus("Playback error: " + error.getErrorCodeName() + " - " + error.getMessage());
                     showErrorHud("Video link is not working");
@@ -1233,6 +1302,127 @@ public class PlayerActivity extends Activity {
         } catch (Exception e) {
             setStatus("Could not start: " + e.getMessage());
             showErrorHud("Video link is not working");
+        }
+    }
+
+    // ==========================================
+    // <Capture> LINKS
+    // ==========================================
+    private void startOrPlay() {
+        if (captureMode) { startCapture(); return; }
+        if (captureEngine != null) captureEngine.stop();
+        capturing = false;
+        capturedLinks = new ArrayList<>();
+        activeCapturedUrl = "";
+        updateCaptureLinksRow();
+        playLink();
+    }
+
+    private void startCapture() {
+        if (player != null) { try { player.stop(); player.clearMediaItems(); } catch (Exception ignored) {} }
+        wipeCookies();
+        capturing = true;
+        lastCaptureText = "";
+        capturedLinks = new ArrayList<>();
+        triedCaptured.clear();
+        activeCapturedUrl = "";
+        if (captureEngine == null) captureEngine = new CaptureEngine(this, captureHolder, captureListener);
+        updateCaptureLinksRow();
+        updateInfoPanel();
+        setStatus("Capturing video link...");
+        showCaptureHud("");
+        captureEngine.start(capturePageUrl);
+    }
+
+    private final CaptureEngine.Listener captureListener = new CaptureEngine.Listener() {
+        @Override public void onCaptureStatus(String text) {
+            if (capturing) { showCaptureHud(text); setStatus("Capturing: " + text); }
+        }
+
+        @Override public void onLinksChanged(List<CaptureEngine.Captured> links) {
+            capturedLinks = new ArrayList<>(links);
+            updateCaptureLinksRow();
+        }
+
+        @Override public void onFirstPlayable(CaptureEngine.Captured link) {
+            if (!capturing) return;
+            capturing = false;
+            playCaptured(link);
+        }
+
+        @Override public void onCaptureFinished(int count) {
+            if (captureEngine != null) capturedLinks = new ArrayList<>(captureEngine.links());
+            if (capturing) {
+                capturing = false;
+                if (!capturedLinks.isEmpty()) playCaptured(capturedLinks.get(0));
+                else {
+                    setStatus("No video link found on this page. Tap \"ব্রাউজার দেখুন\" to start the video yourself.");
+                    showErrorHud("কোনো ভিডিও লিংক পাওয়া যায়নি");
+                }
+            }
+            updateCaptureLinksRow();
+        }
+    };
+
+    private void playCaptured(CaptureEngine.Captured c) {
+        activeCapturedUrl = c.getUrl();
+        triedCaptured.add(c.getUrl());
+        rawLink = c.playLink();
+        useBrowserCookies = true;
+        if (captureEngine != null && !captureEngine.getUserAgent().isEmpty()) webUserAgent = captureEngine.getUserAgent();
+        if (title == null || title.isEmpty()) title = c.getName();
+        capturing = false;
+        hideErrorHud();
+        updateInfoPanel();
+        updateCaptureLinksRow();
+        playLink();
+    }
+
+    /** The playing captured link failed: try the next captured link not tried yet. */
+    private boolean tryNextCaptured() {
+        if (!captureMode || capturedLinks.isEmpty()) return false;
+        for (CaptureEngine.Captured c : capturedLinks) {
+            if (triedCaptured.contains(c.getUrl())) continue;
+            String t = c.type();
+            if (!"M3U8".equals(t) && !"MPD".equals(t) && !"MP4".equals(t) && !"MKV".equals(t) && !"WEBM".equals(t)
+                    && !"M4V".equals(t) && !"MOV".equals(t) && !"VIDEO".equals(t)) continue;
+            showGestureHud("↻", "পরের লিংক চেষ্টা করা হচ্ছে", -1);
+            playCaptured(c);
+            return true;
+        }
+        return false;
+    }
+
+    /** Captured links as buttons in one horizontal row right below the player. */
+    private void updateCaptureLinksRow() {
+        if (captureLinksRow == null) return;
+        if (captureBrowserButton != null) captureBrowserButton.setVisibility(captureMode ? View.VISIBLE : View.GONE);
+        captureLinksRow.removeAllViews();
+        if (!captureMode || capturedLinks.isEmpty()) { captureLinksScroll.setVisibility(View.GONE); return; }
+        captureLinksScroll.setVisibility(View.VISIBLE);
+        for (int i = 0; i < capturedLinks.size(); i++) {
+            final CaptureEngine.Captured c = capturedLinks.get(i);
+            boolean active = c.getUrl().equals(activeCapturedUrl);
+            TextView b = new TextView(this);
+            b.setText((i + 1) + ". " + c.type());
+            b.setTextColor(Color.WHITE);
+            b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            b.setTypeface(null, Typeface.BOLD);
+            b.setGravity(Gravity.CENTER);
+            b.setPadding(dp(14), 0, dp(14), 0);
+            b.setSingleLine(true);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(active ? Color.rgb(23, 105, 224) : Color.argb(200, 35, 48, 67));
+            bg.setCornerRadius(dp(9));
+            bg.setStroke(dp(1), active ? Color.rgb(125, 180, 255) : Color.argb(90, 255, 255, 255));
+            b.setBackground(bg);
+            b.setClickable(true);
+            b.setFocusable(true);
+            b.setOnClickListener(v -> { if (!c.getUrl().equals(activeCapturedUrl)) playCaptured(c); });
+            b.setOnLongClickListener(v -> { toast(c.getName()); return true; });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(40));
+            lp.rightMargin = dp(8);
+            captureLinksRow.addView(b, lp);
         }
     }
 
@@ -1707,14 +1897,22 @@ public class PlayerActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (captureEngine != null) captureEngine.onResume();
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
         if (player != null && !isInPip()) player.pause();
+        if (captureEngine != null && !isInPip()) captureEngine.onPause();
     }
 
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        if (captureEngine != null) { captureEngine.destroy(); captureEngine = null; }
         wipeCookies();
         releaseLoudnessEnhancer();
         if (player != null) {
