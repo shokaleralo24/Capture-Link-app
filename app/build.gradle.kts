@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.capturelink.app"
-        minSdk = 21
+        minSdk = 23
         targetSdk = 35
         versionCode = 12
         versionName = "1.8.3"
