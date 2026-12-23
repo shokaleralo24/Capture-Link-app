@@ -105,6 +105,12 @@ class CaptureEngine(
     /** True while a Cloudflare check runs on a page with none of our scripts in it. */
     private var cleanCheck = false
     private var cleanTried = -1
+    /** 0 = no check, 1 = full "Just a moment" page, 2 = a check box inside a normal page. */
+    private var challengeKind = 0
+    /** The user opened the web page with the Browser button: show it again after the check. */
+    private var userBrowser = false
+    private var lastProbeAt = 0L
+    private var widgetSeenAt = 0L
 
     init { createWebView() }
 
@@ -127,6 +133,8 @@ class CaptureEngine(
     /** Start a fresh capture of this web page (old links are forgotten; cookies/logins stay). */
     fun start(pageUrl: String) {
         if (destroyed) return
+        userBrowser = false
+        widgetSeenAt = 0L
         var url = pageUrl.trim()
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) url = "https://$url"
         val host = Uri.parse(url).host
@@ -167,9 +175,16 @@ class CaptureEngine(
         if (webView?.url.isNullOrBlank() || webView?.url == "about:blank") {
             if (currentPageUrl.isNotBlank()) start(currentPageUrl) else return
         }
+        userBrowser = true
+        if (verifyDialog && browserDialog != null) return
         verifyDialog = false
-        showBrowserDialog("ওয়েবপেজ — ভিডিও চালু করলে লিংক ধরা পড়বে")
+        showBrowserDialog(browserHeading)
+        // The page may already be on a check: look right away.
+        probeChallenge()
     }
+
+    private val browserHeading = "ওয়েবপেজ — ভিডিও চালু করলে লিংক ধরা পড়বে"
+
 
     fun onPause() { webView?.onPause() }
     fun onResume() { webView?.onResume() }
@@ -250,6 +265,14 @@ class CaptureEngine(
 
     private inner class Client : WebViewClient() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            if (request != null) {
+                val host = request.url?.host.orEmpty()
+                val path = request.url?.path.orEmpty()
+                if (host.equals("challenges.cloudflare.com", true) ||
+                    (path.contains("/cdn-cgi/challenge-platform/") && !path.contains("/scripts/jsd/"))) {
+                    ui.post { probeSoon() }
+                }
+            }
             if (request != null && acceptLinks) {
                 val url = request.url?.toString().orEmpty()
                 if (isMediaUrl(url)) {
@@ -289,11 +312,21 @@ class CaptureEngine(
             if (url.isNullOrBlank() || url == "about:blank") return
             view?.title?.let { if (it.isNotBlank() && !it.startsWith("http") && !isChallenge(it, null)) currentTitle = it.trim() }
             onTitleOrPage(view?.title, url)
+            ui.post { probeSoon() }
             act.runOnUiThread { if (captureCount() == 0 && acceptLinks) listener.onCaptureStatus("ভিডিও লিংক খোঁজা হচ্ছে…") }
             if (cleanCheck) return
             if (!documentStartHook) try { view?.evaluateJavascript(frameHook, null) } catch (_: Throwable) {}
             scanPage()
             ui.postDelayed({ scanPage() }, 3000)
+        }
+
+        /** Cloudflare marks its check page with the "cf-mitigated: challenge" header, in any language. */
+        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+            super.onReceivedHttpError(view, request, errorResponse)
+            if (request?.isForMainFrame != true) return
+            val h = errorResponse?.responseHeaders ?: return
+            if (h.entries.any { it.key.equals("cf-mitigated", true) && it.value.contains("challenge", true) })
+                act.runOnUiThread { startChallenge(1) }
         }
 
         /** A crashing/heavy page must not take the app down: rebuild the browser instead. */
@@ -470,23 +503,96 @@ class CaptureEngine(
         act.runOnUiThread {
             if (destroyed) return@runOnUiThread
             if (isChallenge(title, url)) {
-                if (browserDialog == null) {
-                    webView?.let { enterCleanCheck(it) }
-                    verifyDialog = true
-                    showVerifyDialog()
-                    listener.onCaptureStatus("Cloudflare যাচাই চাইছে")
-                }
-            } else if (verifyDialog && browserDialog != null && !title.isNullOrBlank() && !title.startsWith("http") &&
+                startChallenge(1)
+            } else if (verifyDialog && challengeKind == 1 && browserDialog != null && !title.isNullOrBlank() && !title.startsWith("http") &&
                 webView?.url.let { it != null && it != "about:blank" }) {
-                verifyDialog = false
-                webView?.let { exitCleanCheck(it) }
-                // Verified: give the page a fresh 45 s to deliver the video, then the player starts it automatically.
-                noLinkDeadline = System.currentTimeMillis() + 45000
-                listener.onCaptureStatus("যাচাই সম্পন্ন — ভিডিও খোঁজা চলছে…")
-                ui.postDelayed({ if (!verifyDialog) closeBrowserDialog() }, 600)
+                // A full check page in another language keeps a non-English title: only finish once the page is no longer a check.
+                webView?.evaluateJavascript(challengePageJs) { r -> if (r?.trim('"') == "no") finishChallenge(true) }
             }
         }
     }
+
+    /** Opens the dark cover for a human check; a plain web page window that is open is swapped for it. */
+    private fun startChallenge(kind: Int) {
+        if (destroyed || verifyDialog) return
+        val wv = webView ?: return
+        if (wv.url.isNullOrBlank() || wv.url == "about:blank") return
+        browserDialog?.let { dropBrowserDialogQuietly(it) }
+        challengeKind = kind
+        // A full check page is opened once more without our scripts; a check box inside a page is left as it is.
+        if (kind == 1) enterCleanCheck(wv)
+        verifyDialog = true
+        showVerifyDialog()
+        if (browserDialog == null) { verifyDialog = false; return }
+        listener.onCaptureStatus("Cloudflare যাচাই চাইছে")
+    }
+
+    private fun finishChallenge(reload: Boolean) {
+        if (!verifyDialog) return
+        verifyDialog = false
+        webView?.let { if (reload) exitCleanCheck(it) else restoreHooks(it) }
+        // Verified: give the page a fresh 45 s to deliver the video, then the player starts it automatically.
+        noLinkDeadline = System.currentTimeMillis() + 45000
+        listener.onCaptureStatus("যাচাই সম্পন্ন — ভিডিও খোঁজা চলছে…")
+        val reopen = userBrowser
+        ui.postDelayed({
+            if (verifyDialog) return@postDelayed
+            closeBrowserDialog()
+            if (reopen) ui.postDelayed({ if (!verifyDialog && browserDialog == null && !destroyed) showBrowserDialog(browserHeading) }, 350)
+        }, 600)
+    }
+
+    /** Closes the plain web page window without its usual clean-up, so the check cover can take the page over. */
+    private fun dropBrowserDialogQuietly(d: Dialog) {
+        try { d.setOnDismissListener(null); d.dismiss() } catch (_: Throwable) {}
+        webView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        browserDialog = null
+        dialogTitle = null
+    }
+
+    /** Looks for a check a few times after a Cloudflare request, since the box appears a moment later. */
+    private fun probeSoon() {
+        val now = System.currentTimeMillis()
+        if (now - lastProbeAt < 1200) return
+        lastProbeAt = now
+        probeChallenge()
+        for (ms in longArrayOf(1500, 3000, 5000, 8000)) ui.postDelayed({ probeChallenge() }, ms)
+    }
+
+    /** Reads the page only (nothing is changed): is it a check page, or does it hold an unticked check box? */
+    private fun probeChallenge() {
+        if (destroyed || verifyDialog) return
+        val wv = webView ?: return
+        if (wv.url.isNullOrBlank() || wv.url == "about:blank") return
+        try {
+            wv.evaluateJavascript(challengePageJs) { r ->
+                when (r?.trim('"')) {
+                    "page" -> startChallenge(1)
+                    "box" -> {
+                        // Shown only when the box is still waiting a moment later, so boxes that pass alone never flash the cover.
+                        val now = System.currentTimeMillis()
+                        if (widgetSeenAt == 0L || now - widgetSeenAt > 20000) widgetSeenAt = now
+                        else if (now - widgetSeenAt >= 1200) startChallenge(2)
+                    }
+                    else -> widgetSeenAt = 0L
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** "page" = Cloudflare check page (any language), "box" = visible unticked check box, "done" = ticked, "no" = none. */
+    private val challengePageJs = """(function(){try{
+ var d=document; if(!d.documentElement) return 'no';
+ if(window._cf_chl_opt||d.querySelector('#challenge-form,#challenge-stage,#challenge-running,script[src*="/cdn-cgi/challenge-platform/h/"][src*="orchestrate"]')) return 'page';
+ var ins=d.querySelectorAll('input[name="cf-turnstile-response"],input[id^="cf-chl-widget"]');
+ var f=d.querySelectorAll('iframe[src*="challenges.cloudflare.com"]');
+ if(!ins.length&&!f.length) return 'no';
+ for(var i=0;i<ins.length;i++) if(ins[i].value) return 'done';
+ var c=[]; for(var i=0;i<ins.length;i++) if(ins[i].parentElement) c.push(ins[i].parentElement); for(var i=0;i<f.length;i++) c.push(f[i]);
+ for(var i=0;i<c.length;i++){ var r=c[i].getBoundingClientRect(); var st=getComputedStyle(c[i]);
+  if(r.width>=120&&r.height>=40&&r.height<=220&&st.visibility!=='hidden'&&st.display!=='none'&&st.opacity!=='0') return 'box'; }
+ return 'no';
+}catch(e){return 'no';}})()"""
 
     /**
      * Cloudflare rejects the check box when the page is changed by our capture scripts or when the browser
@@ -589,6 +695,12 @@ class CaptureEngine(
         val poll = object : Runnable {
             override fun run() {
                 if (browserDialog !== d || destroyed) return
+                if (challengeKind == 2) try {
+                    wv.evaluateJavascript(challengePageJs) { r ->
+                        val v = r?.trim('"')
+                        if (browserDialog === d && verifyDialog && (v == "done" || (v == "no" && shown))) finishChallenge(false)
+                    }
+                } catch (_: Throwable) {}
                 if (fallback) { ui.postDelayed(this, 1000); return }
                 try {
                     wv.evaluateJavascript(verifyFindJs) { raw ->

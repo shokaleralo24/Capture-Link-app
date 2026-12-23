@@ -11,8 +11,8 @@ android {
         applicationId = "com.capturelink.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.8.3"
+        versionCode = 13
+        versionName = "1.8.4"
     }
 
     signingConfigs {
