@@ -51,7 +51,7 @@ dependencies {
     implementation("androidx.media3:media3-effect:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.webkit:webkit:1.18.0")
+    implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("com.github.bumptech.glide:glide:4.16.0")
     // FFmpeg audio decoder (AC-3, E-AC3, DTS, TrueHD ...) prebuilt for this Media3 version
