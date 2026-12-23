@@ -794,6 +794,7 @@ class CaptureEngine(
         val t = TextView(act).apply { text = heading; setTextColor(Color.WHITE); textSize = 14f; maxLines = 2 }
         dialogTitle = t
         bar.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(Button(act).apply { text = "যাচাই মুছুন"; setOnClickListener { forgetHumanCheck() } })
         bar.addView(Button(act).apply { text = "বন্ধ"; setOnClickListener { closeBrowserDialog() } })
         val inner = FrameLayout(act)
         box.addView(bar, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -814,6 +815,31 @@ class CaptureEngine(
         }
         browserDialog = d
         try { d.show() } catch (_: Throwable) { browserDialog = null }
+    }
+
+    /**
+     * Forgets only Cloudflare's "you are human" pass for the open site (cf_clearance and its helper cookies),
+     * then opens the page again so the check can be tested. Playlists, saved links and other logins stay.
+     */
+    private fun forgetHumanCheck() {
+        val wv = webView ?: return
+        val url = wv.url?.takeIf { it.startsWith("http") } ?: currentPageUrl.takeIf { it.isNotBlank() } ?: return
+        val host = Uri.parse(url).host ?: return
+        val base = baseDomain(host)
+        val cm = CookieManager.getInstance()
+        val names = listOf("cf_clearance", "__cf_bm", "cf_chl_rc_ni", "cf_chl_rc_i", "cf_chl_rc_m", "__cflb", "_cfuvid")
+        val targets = linkedSetOf("https://$host", "http://$host")
+        if (base.isNotEmpty()) { targets.add("https://$base"); targets.add("http://$base") }
+        for (t in targets) for (n in names) {
+            cm.setCookie(t, "$n=; Max-Age=0; Path=/")
+            if (base.isNotEmpty()) cm.setCookie(t, "$n=; Max-Age=0; Path=/; Domain=.$base")
+            cm.setCookie(t, "$n=; Max-Age=0; Path=/; Domain=$host")
+        }
+        cm.flush()
+        cleanTried = -1
+        widgetSeenAt = 0L
+        listener.onCaptureStatus("যাচাই মুছে ফেলা হয়েছে — পেজ আবার খোলা হচ্ছে…")
+        try { wv.reload() } catch (_: Throwable) {}
     }
 
     private fun closeBrowserDialog() {
