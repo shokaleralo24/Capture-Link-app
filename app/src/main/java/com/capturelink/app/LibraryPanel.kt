@@ -41,6 +41,8 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -59,10 +61,29 @@ class LibraryPanel(
     data class MovieLink(val label: String, val url: String)
     data class Movie(val title: String, val details: String, val img: String, val date: String, val links: List<MovieLink>)
     data class Channel(val name: String, val url: String, val logo: String, val group: String)
+    data class Match(val event: String, val team1: String, val team2: String, val logo1: String, val logo2: String,
+                     val start: Long, val hot: Boolean, val links: List<MovieLink>) {
+        val maxDuration: Long get() {
+            val l = event.uppercase(Locale.ROOT)
+            return when { l.contains("TEST") -> 432_000_000L; l.contains("ODI") -> 36_000_000L; else -> 10_800_000L }
+        }
+        val isTest get() = event.uppercase(Locale.ROOT).contains("TEST")
+        val fullTitle get() = listOf(event, listOf(team1, team2).filter { it.isNotBlank() }.joinToString(" vs "))
+            .filter { it.isNotBlank() }.joinToString(" - ")
+        /** 0 = live, 1 = upcoming, 2 = finished (same rules as RasVibe Home). */
+        fun state(now: Long): Int {
+            if (start <= 0) return 1
+            val diff = start - now
+            return if (diff > 0) 1 else if (-diff <= maxDuration) 0 else 2
+        }
+        /** Finished more than 2 hours ago: hidden like on RasVibe Home. */
+        fun expired(now: Long) = start > 0 && now - (start + maxDuration) > 7_200_000L
+    }
 
     private companion object {
         const val TYPE_MOVIE = "movie"
         const val TYPE_M3U = "m3u"
+        const val TYPE_EVENT = "event"
         const val TYPE_AUTO = "auto"
         const val DEFAULT_MOVIES = "https://raw.githubusercontent.com/app501733661143-netizen/MLSBD/refs/heads/main/movies.json"
 
@@ -94,6 +115,14 @@ class LibraryPanel(
         val PL_LOGO_BG = Color.parseColor("#2b313b")
         val GREEN = Color.parseColor("#10b981")
         val SKY = Color.parseColor("#38bdf8")
+        // RasVibe "My Live Events" match card colours
+        val EV_CARD_TOP = Color.parseColor("#182234")
+        val EV_CARD_BOTTOM = Color.parseColor("#121926")
+        val EV_RED = Color.parseColor("#f43f5e")
+        val EV_ORANGE = Color.parseColor("#f59e0b")
+        val EV_TEAM = Color.parseColor("#f8fafc")
+        val EV_DATE = Color.parseColor("#94a3b8")
+        val EV_CATS = listOf("All", "Live", "Upcoming", "Recent", "Hot Matches")
     }
 
     private val prefs = act.getSharedPreferences("library", Context.MODE_PRIVATE)
@@ -128,12 +157,23 @@ class LibraryPanel(
     private var lastText = ""
     private var allMovies: List<Movie> = emptyList()
     private var allChannels: List<Channel> = emptyList()
+    private var allMatches: List<Match> = emptyList()
     private var showingM3u = false
+    private var showingEvents = false
+    private var eventCategory = "All"
     private var activeCategory = "All"
     private var popup: Dialog? = null
 
     private val movieAdapter = MovieAdapter()
     private val channelAdapter = ChannelAdapter()
+    private val matchAdapter = MatchAdapter()
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!showingEvents || !isOpen()) return
+            tickTimers()
+            ui.postDelayed(this, 1000)
+        }
+    }
 
     init {
         loadSources()
@@ -151,13 +191,13 @@ class LibraryPanel(
             setTypeface(null, Typeface.BOLD)
         })
         panel.addView(TextView(act).apply {
-            text = "চাপলে খুলবে • ধরে রাখলে এডিট/মুছুন"
+            text = "চাপলে খুলবে • ✎ এডিট • ↻ আপডেট • 🗑 মুছুন"
             textSize = 10f
             setTextColor(Color.parseColor("#8b949e"))
             setPadding(0, dp(2), 0, dp(8))
         })
         emptySources = TextView(act).apply {
-            text = "এখনো কোনো লিস্ট নেই।\nনিচের ＋ Add List চেপে মুভি লিস্ট বা M3U প্লেলিস্টের লিংক দিন।"
+            text = "এখনো কোনো লিস্ট নেই।\nনিচের ＋ Add List চেপে মুভি লিস্ট, ইভেন্ট/ম্যাচ লিস্ট বা M3U প্লেলিস্টের লিংক দিন।"
             textSize = 12f
             setTextColor(Color.parseColor("#8b949e"))
             gravity = Gravity.CENTER
@@ -311,7 +351,7 @@ class LibraryPanel(
 
     /** Same look as the playlist cards on RasVibe Home (cat-card). */
     private fun sourceCard(s: Source): View {
-        val accent = when (s.type) { TYPE_M3U -> GREEN; TYPE_MOVIE -> SKY; else -> PL_ACTIVE }
+        val accent = when (s.type) { TYPE_M3U -> GREEN; TYPE_MOVIE -> SKY; TYPE_EVENT -> EV_RED; else -> PL_ACTIVE }
         val card = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -333,7 +373,7 @@ class LibraryPanel(
             Glide.with(act.applicationContext).load(cleanImg(s.logo)).diskCacheStrategy(DiskCacheStrategy.ALL).into(iv)
         } else {
             icon.addView(TextView(act).apply {
-                text = when (s.type) { TYPE_M3U -> "📺"; TYPE_MOVIE -> "🎬"; else -> "📃" }
+                text = when (s.type) { TYPE_M3U -> "📺"; TYPE_MOVIE -> "🎬"; TYPE_EVENT -> "🏏"; else -> "📃" }
                 textSize = 18f
                 gravity = Gravity.CENTER
             }, FrameLayout.LayoutParams(-1, -1))
@@ -349,7 +389,7 @@ class LibraryPanel(
             ellipsize = TextUtils.TruncateAt.END
         })
         texts.addView(TextView(act).apply {
-            text = when (s.type) { TYPE_M3U -> "M3U প্লেলিস্ট"; TYPE_MOVIE -> "মুভি লিস্ট"; else -> "লিস্ট" } +
+            text = when (s.type) { TYPE_M3U -> "M3U প্লেলিস্ট"; TYPE_MOVIE -> "মুভি লিস্ট"; TYPE_EVENT -> "ইভেন্ট / ম্যাচ লিস্ট"; else -> "লিস্ট" } +
                 "  •  " + (android.net.Uri.parse(s.url).host ?: s.url)
             textSize = 10f
             setTextColor(accent)
@@ -357,23 +397,83 @@ class LibraryPanel(
             ellipsize = TextUtils.TruncateAt.END
         })
         card.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        card.addView(TextView(act).apply { text = "›"; textSize = 24f; setTextColor(MUTED) })
+        fun action(label: String, color: Int, onTap: () -> Unit) = TextView(act).apply {
+            text = label
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(color)
+            background = pressable(PL_LOGO_BG, PL_BORDER, 8, PL_BORDER)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onTap() }
+        }
+        val lp = { LinearLayout.LayoutParams(dp(32), dp(32)).apply { leftMargin = dp(5) } }
+        card.addView(action("✎", Color.WHITE) { editSource(s) }, lp())
+        card.addView(action("↻", SKY) { refreshSource(s) }, lp())
+        card.addView(action("🗑", EV_RED) { confirmDelete(s) }, lp())
         return card
+    }
+
+    /** "Update": download the list again now and keep the new copy. */
+    private fun refreshSource(s: Source) {
+        toast("\"${s.name}\" আপডেট হচ্ছে…")
+        io.execute {
+            try {
+                val text = download(s.url)
+                try { cacheFile(s.url).writeText(text) } catch (_: Exception) { }
+                val detected = detectType(text, s.type)
+                ui.post {
+                    val idx = sources.indexOfFirst { it.url == s.url && it.name == s.name }
+                    if (idx >= 0 && sources[idx].type != detected) { sources[idx] = sources[idx].copy(type = detected); saveSources(); renderSources() }
+                    toast("\"${s.name}\" আপডেট হয়েছে")
+                }
+            } catch (e: Exception) {
+                ui.post { toast("আপডেট করা যায়নি (${e.message ?: "error"})") }
+            }
+        }
+    }
+
+    private fun confirmDelete(s: Source) {
+        AlertDialog.Builder(act)
+            .setMessage("\"${s.name}\" লিস্ট থেকে মুছে ফেলবেন?")
+            .setPositiveButton("মুছুন") { _, _ ->
+                sources.remove(s); saveSources(); renderSources()
+                cacheFile(s.url).delete()
+            }
+            .setNegativeButton("বাতিল", null)
+            .show()
+    }
+
+    private fun download(url: String): String {
+        val req = Request.Builder().url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+            .build()
+        return http.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+            r.body?.string() ?: ""
+        }
+    }
+
+    /** M3U playlist, event/match JSON (eventTitle / team1Title / streamLink) or movie JSON. */
+    private fun detectType(text: String, current: String): String {
+        val t = text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+        if (t.startsWith("#EXTM3U") || t.contains("#EXTINF") ||
+            (current == TYPE_M3U && !t.startsWith("[") && !t.startsWith("{"))) return TYPE_M3U
+        val head = t.take(4000)
+        if (head.contains("\"team1Title\"") || head.contains("\"streamLink\"") ||
+            (head.contains("\"eventTitle\"") && head.contains("\"matchTime\""))) return TYPE_EVENT
+        return TYPE_MOVIE
     }
 
     private fun sourceMenu(s: Source) {
         AlertDialog.Builder(act)
             .setTitle(s.name)
-            .setItems(arrayOf("এডিট করুন", "মুছে ফেলুন")) { _, which ->
-                if (which == 0) editSource(s)
-                else AlertDialog.Builder(act)
-                    .setMessage("\"${s.name}\" লিস্ট থেকে মুছে ফেলবেন?")
-                    .setPositiveButton("মুছুন") { _, _ ->
-                        sources.remove(s); saveSources(); renderSources()
-                        cacheFile(s.url).delete()
-                    }
-                    .setNegativeButton("বাতিল", null)
-                    .show()
+            .setItems(arrayOf("এডিট করুন", "আপডেট করুন (নতুন করে লোড)", "মুছে ফেলুন")) { _, which ->
+                when (which) {
+                    0 -> editSource(s)
+                    1 -> refreshSource(s)
+                    else -> confirmDelete(s)
+                }
             }
             .show()
     }
@@ -387,7 +487,7 @@ class LibraryPanel(
         val url = field("URL (https://…)", old?.url ?: "").apply { inputType = InputType.TYPE_TEXT_VARIATION_URI }
         box.addView(name); box.addView(url)
         box.addView(TextView(act).apply {
-            text = "মুভি লিস্ট (JSON) নাকি M3U প্লেলিস্ট — অ্যাপ নিজেই বুঝে নেবে"
+            text = "মুভি লিস্ট (JSON), ইভেন্ট/ম্যাচ লিস্ট (JSON) নাকি M3U প্লেলিস্ট — অ্যাপ নিজেই বুঝে নেবে"
             textSize = 11f
             setTextColor(Color.GRAY)
             setPadding(dp(4), dp(6), 0, 0)
@@ -431,6 +531,7 @@ class LibraryPanel(
     fun close() {
         loadToken++
         hideKeyboard()
+        ui.removeCallbacks(ticker)
         overlay.visibility = View.GONE
     }
 
@@ -440,7 +541,10 @@ class LibraryPanel(
         overlayCount.text = ""
         searchBox.setText("")
         activeCategory = "All"
-        allMovies = emptyList(); allChannels = emptyList()
+        allMovies = emptyList(); allChannels = emptyList(); allMatches = emptyList()
+        showingEvents = false
+        eventCategory = "All"
+        ui.removeCallbacks(ticker)
         lastText = ""
         recycler.adapter = null
         catScroll.visibility = View.GONE
@@ -455,13 +559,7 @@ class LibraryPanel(
         if (cached != null) show(s, cached, token) else showStatus("লোড হচ্ছে…", true)
         io.execute {
             try {
-                val req = Request.Builder().url(s.url)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
-                    .build()
-                val text = http.newCall(req).execute().use { r ->
-                    if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
-                    r.body?.string() ?: ""
-                }
+                val text = download(s.url)
                 try { cache.writeText(text) } catch (_: Exception) { }
                 ui.post { if (token == loadToken && text != lastText) show(s, text, token) }
             } catch (e: Exception) {
@@ -478,10 +576,11 @@ class LibraryPanel(
         if (token != loadToken) return
         lastText = text
         val t = text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
-        val m3u = t.startsWith("#EXTM3U") || t.contains("#EXTINF") ||
-            (s.type == TYPE_M3U && !t.startsWith("[") && !t.startsWith("{"))
+        val detected = detectType(t, s.type)
+        val m3u = detected == TYPE_M3U
         showingM3u = m3u
-        val detected = if (m3u) TYPE_M3U else TYPE_MOVIE
+        showingEvents = detected == TYPE_EVENT
+        ui.removeCallbacks(ticker)
         if (s.type != detected) {
             val idx = sources.indexOfFirst { it.url == s.url && it.name == s.name }
             if (idx >= 0) {
@@ -491,9 +590,18 @@ class LibraryPanel(
                 saveSources(); renderSources()
             }
         }
-        if (m3u) {
+        if (showingEvents) {
+            allMatches = try { parseMatches(t) } catch (_: Exception) { emptyList() }
+            allMovies = emptyList(); allChannels = emptyList()
+            buildEventCategories()
+            val w = act.resources.configuration.screenWidthDp
+            recycler.layoutManager = if (w >= 600) GridLayoutManager(act, maxOf(2, w / 340)) else LinearLayoutManager(act)
+            recycler.adapter = matchAdapter
+            overlay.setBackgroundColor(PL_BG)
+            ui.postDelayed(ticker, 1000)
+        } else if (m3u) {
             allChannels = parseM3u(t)
-            allMovies = emptyList()
+            allMovies = emptyList(); allMatches = emptyList()
             buildCategories()
             val cols = maxOf(4, act.resources.configuration.screenWidthDp / 100)
             recycler.layoutManager = GridLayoutManager(act, cols)
@@ -501,7 +609,7 @@ class LibraryPanel(
             overlay.setBackgroundColor(PL_BG)
         } else {
             allMovies = try { parseMovies(t) } catch (_: Exception) { emptyList() }
-            allChannels = emptyList()
+            allChannels = emptyList(); allMatches = emptyList()
             catScroll.visibility = View.GONE
             recycler.layoutManager = GridLayoutManager(act, movieColumns())
             recycler.adapter = movieAdapter
@@ -512,6 +620,24 @@ class LibraryPanel(
 
     private fun applyFilter() {
         val q = searchBox.text.toString().trim().lowercase(Locale.ROOT)
+        if (showingEvents) {
+            val now = System.currentTimeMillis()
+            val valid = sortMatches(allMatches.filter { !it.expired(now) }, now)
+            val list = valid.filter { m ->
+                val st = m.state(now)
+                val inCat = when (eventCategory) {
+                    "Live" -> st == 0; "Upcoming" -> st == 1; "Recent" -> st == 2; "Hot Matches" -> m.hot; else -> true
+                }
+                inCat && (q.isEmpty() || "${m.event} ${m.team1} ${m.team2}".lowercase(Locale.ROOT).contains(q))
+            }
+            matchAdapter.items = list
+            matchAdapter.notifyDataSetChanged()
+            overlayCount.text = "${valid.size}টি ম্যাচ"
+            if (valid.isEmpty() && lastText.isNotEmpty()) showStatus("এই লিস্টে এখন কোনো ম্যাচ নেই", false)
+            else if (list.isEmpty() && lastText.isNotEmpty()) showStatus("No $eventCategory matches found.", false)
+            else hideStatus()
+            return
+        }
         if (showingM3u) {
             val list = allChannels.filter {
                 (activeCategory == "All" || it.group == activeCategory) && (q.isEmpty() || it.name.lowercase(Locale.ROOT).contains(q))
@@ -554,6 +680,36 @@ class LibraryPanel(
         catScroll.visibility = if (allChannels.isEmpty()) View.GONE else View.VISIBLE
     }
 
+    /** RasVibe "My Live Events" chips: All / Live / Upcoming / Recent / Hot Matches with counts. */
+    private fun buildEventCategories() {
+        catBar.removeAllViews()
+        val now = System.currentTimeMillis()
+        val valid = allMatches.filter { !it.expired(now) }
+        val counts = mapOf(
+            "All" to valid.size,
+            "Live" to valid.count { it.state(now) == 0 },
+            "Upcoming" to valid.count { it.state(now) == 1 },
+            "Recent" to valid.count { it.state(now) == 2 },
+            "Hot Matches" to valid.count { it.hot }
+        )
+        EV_CATS.forEachIndexed { i, cat ->
+            val active = cat == eventCategory
+            val chip = TextView(act).apply {
+                text = "$cat (${counts[cat] ?: 0})"
+                textSize = 12f
+                setTextColor(if (active) Color.WHITE else GREEN)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = rounded(if (active) GREEN else PL_CARD, 10, GREEN, 2)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { eventCategory = cat; buildEventCategories(); applyFilter() }
+            }
+            catBar.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i > 0) leftMargin = dp(8) })
+        }
+        catScroll.visibility = View.VISIBLE
+    }
+
     private fun showStatus(msg: String, loading: Boolean) {
         statusText.text = msg
         spinner.visibility = if (loading) View.VISIBLE else View.GONE
@@ -585,6 +741,69 @@ class LibraryPanel(
             out.add(Movie(title.ifEmpty { "Untitled" }, pick("details", "description", "desc"), pick("img", "image", "poster", "thumbnail", "logo"), pick("date"), parseLinks(link)))
         }
         return out
+    }
+
+    /** Event list JSON: an array of {eventTitle, matchTime, team1Title, team1Logo, team2Title, team2Logo, isHot, streamLink}. */
+    private fun parseMatches(text: String): List<Match> {
+        val arr: JSONArray = if (text.startsWith("[")) JSONArray(text) else {
+            val o = JSONObject(text)
+            var found: JSONArray? = null
+            for (k in listOf("matches", "events", "items", "data", "list")) { found = o.optJSONArray(k); if (found != null) break }
+            if (found == null) {
+                val keys = o.keys()
+                while (keys.hasNext() && found == null) found = o.optJSONArray(keys.next())
+            }
+            found ?: JSONArray()
+        }
+        val out = ArrayList<Match>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            fun pick(vararg k: String): String { for (key in k) { val v = o.optString(key, ""); if (v.isNotBlank() && v != "null") return v.trim() }; return "" }
+            val hotRaw = o.opt("isHot")
+            val hot = hotRaw == true || hotRaw?.toString().equals("true", true) || hotRaw?.toString() == "1"
+            out.add(Match(
+                pick("eventTitle", "title", "league"),
+                pick("team1Title", "team1"), pick("team2Title", "team2"),
+                pick("team1Logo"), pick("team2Logo"),
+                parseTime(pick("matchTime", "startTime", "time")),
+                hot,
+                parseLinks(pick("streamLink", "links", "link", "url"))
+            ))
+        }
+        return out
+    }
+
+    private fun parseTime(raw: String): Long {
+        if (raw.isBlank()) return 0
+        raw.toLongOrNull()?.let { return if (it < 100_000_000_000L) it * 1000 else it }
+        val s = raw.trim().replace(' ', 'T')
+        val patterns = listOf("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", "yyyy-MM-dd'T'HH:mm:ssXXX", "yyyy-MM-dd'T'HH:mmXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm")
+        for (p in patterns) {
+            try {
+                val f = SimpleDateFormat(p, Locale.US).apply { isLenient = false }
+                val pos = java.text.ParsePosition(0)
+                val d = f.parse(s, pos)
+                if (d != null && pos.index == s.length) return d.time
+            } catch (_: Exception) { }
+        }
+        return 0
+    }
+
+    /** RasVibe order: cricket first, then live → upcoming → finished, hot first, then by time. */
+    private fun sortMatches(list: List<Match>, now: Long): List<Match> {
+        fun cricket(m: Match): Int {
+            val text = "${m.event} ${m.team1} ${m.team2}".uppercase(Locale.ROOT)
+            return if (text.contains("CRICKET") || Regex("\\b(T20|ODI|TEST|IPL|BBL|BPL|PSL|CPL|T10)\\b").containsMatchIn(text)) 1 else 0
+        }
+        return list.sortedWith(Comparator { a, b ->
+            val ca = cricket(a); val cb = cricket(b)
+            if (ca != cb) return@Comparator cb - ca
+            val sa = a.state(now); val sb = b.state(now)
+            if (sa != sb) return@Comparator sa - sb
+            if (a.hot != b.hot) return@Comparator if (a.hot) -1 else 1
+            if (sa == 2) b.start.compareTo(a.start) else a.start.compareTo(b.start)
+        })
     }
 
     /** Same rules as the RasVibe multi-link parser: "label,,url,)label,,url". The <Capture> marker is removed. */
@@ -815,6 +1034,293 @@ class LibraryPanel(
             w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         }
         dlg.setOnDismissListener { if (popup === dlg) popup = null }
+        popup = dlg
+        dlg.show()
+    }
+
+    // ================= event list (RasVibe "My Live Events" cards) =================
+
+    private inner class MatchHolder(val root: FrameLayout, val hot: TextView, val league: TextView,
+                                    val logo1: ImageView, val name1: TextView, val logo2: ImageView, val name2: TextView,
+                                    val timer: TextView, val time: TextView, val date: TextView, val links: TextView) : RecyclerView.ViewHolder(root) {
+        var match: Match? = null
+    }
+
+    private inner class MatchAdapter : RecyclerView.Adapter<MatchHolder>() {
+        var items: List<Match> = emptyList()
+        override fun getItemCount() = items.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): MatchHolder {
+            val card = FrameLayout(act).apply {
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = eventCardBg(false)
+                isClickable = true
+                isFocusable = true
+                layoutParams = RecyclerView.LayoutParams(-1, dp(118)).apply { setMargins(dp(3), dp(4), dp(3), dp(4)) }
+            }
+            val col = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+            val league = TextView(act).apply {
+                textSize = 11f
+                setTextColor(SKY)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(34), 0, dp(34), dp(4))
+            }
+            col.addView(league, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+            val row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            fun team(): Pair<LinearLayout, Pair<ImageView, TextView>> {
+                val t = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+                val logo = ImageView(act).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(dp(2), SKY) }
+                    setPadding(dp(2), dp(2), dp(2), dp(2))
+                    outlineProvider = ViewOutlineProvider.BACKGROUND
+                    clipToOutline = true
+                }
+                t.addView(logo, LinearLayout.LayoutParams(dp(46), dp(46)))
+                val name = TextView(act).apply {
+                    textSize = 12f
+                    setTextColor(EV_TEAM)
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(4), 0, 0)
+                }
+                t.addView(name, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+                return t to (logo to name)
+            }
+            val (t1, p1) = team()
+            val (t2, p2) = team()
+            val mid = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+            val timer = TextView(act).apply { textSize = 10.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER; maxLines = 2 }
+            val time = TextView(act).apply { textSize = 10f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(0, dp(2), 0, 0) }
+            val date = TextView(act).apply { textSize = 9.5f; setTextColor(EV_DATE); gravity = Gravity.CENTER }
+            val links = TextView(act).apply {
+                textSize = 8.5f; setTextColor(CHIP_TEXT); setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                setPadding(dp(7), dp(1), dp(7), dp(1))
+                background = rounded(CHIP_BG, 9, CHIP_BORDER, 1)
+            }
+            mid.addView(timer, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+            mid.addView(time); mid.addView(date)
+            mid.addView(links, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(3) })
+            row.addView(t1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 35f))
+            row.addView(mid, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 30f))
+            row.addView(t2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 35f))
+            col.addView(row, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+            card.addView(col, FrameLayout.LayoutParams(-1, -1))
+            val hot = TextView(act).apply {
+                text = "HOT 🔥"
+                textSize = 8f
+                setTextColor(Color.WHITE)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(7), dp(2), dp(7), dp(3))
+                background = GradientDrawable().apply {
+                    setColor(EV_RED)
+                    val r = dp(12).toFloat(); val r2 = dp(7).toFloat()
+                    cornerRadii = floatArrayOf(0f, 0f, r, r, 0f, 0f, r2, r2)
+                }
+            }
+            card.addView(hot, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = -dp(8); rightMargin = -dp(10)
+            })
+            return MatchHolder(card, hot, league, p1.first, p1.second, p2.first, p2.second, timer, time, date, links)
+        }
+
+        override fun onBindViewHolder(h: MatchHolder, position: Int) {
+            val m = items[position]
+            h.match = m
+            h.league.text = m.event.ifEmpty { "Live Event" }
+            h.name1.text = m.team1
+            h.name2.text = m.team2
+            h.hot.visibility = if (m.hot) View.VISIBLE else View.GONE
+            if (m.start > 0) {
+                val d = Date(m.start)
+                h.time.text = SimpleDateFormat("hh:mm a", Locale.US).format(d)
+                h.date.text = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(d)
+            } else { h.time.text = ""; h.date.text = "" }
+            h.links.text = if (m.links.size > 1) "${m.links.size} LINKS" else if (m.links.size == 1) "WATCH ▶" else "NO LINK"
+            bindTimer(h.timer, m, System.currentTimeMillis())
+            h.root.background = eventCardBg(m.state(System.currentTimeMillis()) == 0)
+            loadLogo(h.logo1, m.logo1)
+            loadLogo(h.logo2, m.logo2)
+            h.root.setOnClickListener {
+                if (m.links.size == 1) pick(m.links[0].url, labelled(m, m.links[0])) else showMatch(m)
+            }
+            h.root.setOnLongClickListener { showMatch(m); true }
+        }
+    }
+
+    private fun labelled(m: Match, l: MovieLink): String {
+        val label = l.label.trim()
+        return if (label.isNotEmpty() && label != "Watch Now") "${m.fullTitle} - $label" else m.fullTitle
+    }
+
+    /** Gradient border (green → blue → red) like the RasVibe live card; live matches get a red glow border. */
+    private fun eventCardBg(live: Boolean): android.graphics.drawable.Drawable {
+        val border = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+            if (live) intArrayOf(EV_RED, Color.parseColor("#fb7185"), EV_RED) else intArrayOf(GREEN, Color.parseColor("#3b82f6"), EV_RED)).apply {
+            cornerRadius = dp(14).toFloat()
+        }
+        val inner = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(EV_CARD_TOP, EV_CARD_BOTTOM)).apply {
+            cornerRadius = dp(13).toFloat()
+        }
+        val pressedInner = GradientDrawable().apply { setColor(OPTION_PRESSED); cornerRadius = dp(13).toFloat() }
+        fun layer(i: GradientDrawable) = android.graphics.drawable.LayerDrawable(arrayOf(border, i)).apply {
+            val b = dp(2); setLayerInset(1, b, b, b, b)
+        }
+        val focusBorder = GradientDrawable().apply { setColor(PL_ACTIVE); cornerRadius = dp(14).toFloat() }
+        val focused = android.graphics.drawable.LayerDrawable(arrayOf(focusBorder, pressedInner)).apply { val b = dp(3); setLayerInset(1, b, b, b, b) }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), layer(pressedInner))
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), layer(inner))
+        }
+    }
+
+    /** Countdown / live timer text, same wording as RasVibe Home. */
+    private fun bindTimer(tv: TextView, m: Match, now: Long) {
+        if (m.start <= 0) { tv.text = "--:--:--"; tv.setTextColor(Color.WHITE); return }
+        val diff = m.start - now
+        val elapsed = Math.abs(diff)
+        if (diff < 0) {
+            if (m.isTest) {
+                val day = (elapsed / 86_400_000L).toInt() + 1
+                val mod = elapsed % 86_400_000L
+                if (day <= 5 && mod <= 21_600_000L) { tv.setTextColor(EV_RED); tv.text = "● Day $day | Live Session" }
+                else if (day <= 5) { tv.setTextColor(EV_ORANGE); tv.text = "Day $day | Stumps / Break" }
+                else { tv.setTextColor(Color.WHITE); tv.text = "Finished" }
+            } else if (elapsed <= m.maxDuration) {
+                val h = elapsed / 3_600_000L; val mi = (elapsed % 3_600_000L) / 60_000L; val s = (elapsed % 60_000L) / 1000L
+                tv.setTextColor(EV_RED); tv.text = "● Live | Playing ${h}h ${mi}m ${s}s"
+            } else { tv.setTextColor(Color.WHITE); tv.text = "Finished" }
+        } else {
+            val h = diff / 3_600_000L; val mi = (diff % 3_600_000L) / 60_000L; val s = (diff % 60_000L) / 1000L
+            when {
+                h > 24 -> { tv.setTextColor(EV_ORANGE); tv.text = "Start in: ${h / 24}d ${h % 24}h" }
+                h >= 1 -> { tv.setTextColor(EV_ORANGE); tv.text = "Start in: ${h}h ${mi}m" }
+                else -> { tv.setTextColor(GREEN); tv.text = "Start in: ${h}h ${mi}m ${s}s" }
+            }
+        }
+    }
+
+    /** Every second: refresh the timers of the visible cards; when a match changes state, re-sort the list. */
+    private fun tickTimers() {
+        val now = System.currentTimeMillis()
+        var stateChanged = false
+        for (i in 0 until recycler.childCount) {
+            val h = recycler.getChildViewHolder(recycler.getChildAt(i)) as? MatchHolder ?: continue
+            val m = h.match ?: continue
+            bindTimer(h.timer, m, now)
+            val live = m.state(now) == 0
+            val wasLive = h.timer.tag as? Boolean
+            if (wasLive != null && wasLive != live) stateChanged = true
+            h.timer.tag = live
+        }
+        if (stateChanged) { buildEventCategories(); applyFilter() }
+    }
+
+    private fun loadLogo(iv: ImageView, url: String) {
+        val u = cleanImg(url)
+        val g = Glide.with(act.applicationContext)
+        if (u.isEmpty()) { g.clear(iv); iv.setImageResource(android.R.drawable.star_big_on); return }
+        g.load(u).diskCacheStrategy(DiskCacheStrategy.ALL).circleCrop()
+            .error(android.R.drawable.star_big_on).into(iv)
+    }
+
+    /** Match popup: teams, time and one button per stream link (same style as the movie options popup). */
+    private fun showMatch(m: Match) {
+        popup?.dismiss()
+        val dlg = Dialog(act)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val screenH = act.resources.displayMetrics.heightPixels
+        val box = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            background = rounded(MODAL_BG, 12, MODAL_BORDER, 1)
+        }
+        val top = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, dp(8)) }
+        top.addView(TextView(act).apply {
+            text = m.event.ifEmpty { "Match Details" }; textSize = 13f; setTextColor(SKY); setTypeface(null, Typeface.BOLD)
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(TextView(act).apply {
+            text = "×"; textSize = 16f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(CLOSE_BG) }
+            isClickable = true
+            setOnClickListener { dlg.dismiss() }
+        }, LinearLayout.LayoutParams(dp(28), dp(28)))
+        box.addView(top)
+
+        val content = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val teams = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, dp(10)) }
+        fun team(name: String, logo: String) = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            val iv = ImageView(act).apply {
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(dp(2), SKY) }
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                outlineProvider = ViewOutlineProvider.BACKGROUND
+                clipToOutline = true
+            }
+            addView(iv, LinearLayout.LayoutParams(dp(52), dp(52)))
+            loadLogo(iv, logo)
+            addView(TextView(act).apply {
+                text = name; textSize = 12f; setTextColor(EV_TEAM); setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0)
+            }, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        teams.addView(team(m.team1, m.logo1), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 35f))
+        val mid = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        val timer = TextView(act).apply { textSize = 11f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER }
+        bindTimer(timer, m, System.currentTimeMillis())
+        mid.addView(timer, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        mid.addView(TextView(act).apply { text = "VS"; textSize = 14f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER; setPadding(0, dp(3), 0, dp(3)) })
+        if (m.start > 0) mid.addView(TextView(act).apply {
+            text = SimpleDateFormat("hh:mm a  •  dd/MM/yyyy", Locale.US).format(Date(m.start)); textSize = 9.5f; setTextColor(EV_DATE); gravity = Gravity.CENTER
+        })
+        teams.addView(mid, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 30f))
+        teams.addView(team(m.team2, m.logo2), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 35f))
+        content.addView(teams)
+        val tick = object : Runnable { override fun run() { if (dlg.isShowing) { bindTimer(timer, m, System.currentTimeMillis()); ui.postDelayed(this, 1000) } } }
+        ui.postDelayed(tick, 1000)
+
+        content.addView(TextView(act).apply {
+            text = "Watch Options (${m.links.size})"; textSize = 10f; setTextColor(OPTION_TITLE); setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        })
+        if (m.links.isEmpty()) {
+            content.addView(TextView(act).apply { text = "No valid stream links available."; textSize = 10f; setTextColor(MUTED) })
+        }
+        m.links.forEach { link ->
+            val b = LinearLayout(act).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(11), dp(10), dp(11), dp(10))
+                background = pressable(OPTION_BG, OPTION_PRESSED, 7, OPTION_BORDER)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { dlg.dismiss(); pick(link.url, labelled(m, link)) }
+            }
+            b.addView(TextView(act).apply { text = link.label; textSize = 10.5f; setTextColor(Color.WHITE); maxLines = 1; ellipsize = TextUtils.TruncateAt.END },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            b.addView(TextView(act).apply { text = "PLAY ▶"; textSize = 10f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) })
+            content.addView(b, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        }
+        val scroll = MaxHeightScroll(act, (screenH * 0.85).toInt() - dp(60)).apply { isNestedScrollingEnabled = true; addView(content) }
+        box.addView(scroll)
+
+        dlg.setContentView(box)
+        dlg.window?.let { w ->
+            w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val width = minOf((act.resources.displayMetrics.widthPixels * 0.9).toInt(), dp(380))
+            w.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+            w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            w.attributes = w.attributes.apply { y = dp(10); dimAmount = 0.85f }
+            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        }
+        dlg.setOnDismissListener { ui.removeCallbacks(tick); if (popup === dlg) popup = null }
         popup = dlg
         dlg.show()
     }
