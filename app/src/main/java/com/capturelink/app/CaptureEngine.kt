@@ -26,6 +26,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.webkit.ServiceWorkerClientCompat
 import androidx.webkit.ServiceWorkerControllerCompat
@@ -98,6 +99,8 @@ class CaptureEngine(
     private val keepOpenMs = 30000L
     private var chromeMajor = "131"
     private var destroyed = false
+    private var noLinkDeadline = 0L
+    private var verifyPoll: Runnable? = null
 
     init { createWebView() }
 
@@ -134,6 +137,7 @@ class CaptureEngine(
         val mySession = session
         ui.postDelayed({ if (mySession == session) webView?.loadUrl(url) }, 150)
         // Nothing found within 60 s: stop
+        noLinkDeadline = System.currentTimeMillis() + 60000
         ui.postDelayed({ finishCapture(mySession) }, 60000)
     }
 
@@ -452,16 +456,137 @@ class CaptureEngine(
             if (isChallenge(title, url)) {
                 if (browserDialog == null) {
                     verifyDialog = true
-                    showBrowserDialog("মানুষ যাচাই (Cloudflare) — নিচের বক্সে টিক দিন")
+                    showVerifyDialog()
                     listener.onCaptureStatus("Cloudflare যাচাই চাইছে")
                 }
             } else if (verifyDialog && browserDialog != null && !title.isNullOrBlank()) {
                 verifyDialog = false
-                listener.onCaptureStatus("যাচাই সম্পন্ন — লিংক খোঁজা চলছে…")
-                ui.postDelayed({ if (!verifyDialog) closeBrowserDialog() }, 1200)
+                // Verified: give the page a fresh 45 s to deliver the video, then the player starts it automatically.
+                noLinkDeadline = System.currentTimeMillis() + 45000
+                listener.onCaptureStatus("যাচাই সম্পন্ন — ভিডিও খোঁজা চলছে…")
+                ui.postDelayed({ if (!verifyDialog) closeBrowserDialog() }, 600)
             }
         }
     }
+
+    /**
+     * Human-verification pop-up: only the Cloudflare check box is visible (all other page text is hidden),
+     * with a short English + Bangla hint. It closes by itself once the check passes.
+     */
+    private fun showVerifyDialog() {
+        val wv = webView ?: return
+        if (act.isFinishing || browserDialog != null) return
+        val d = Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = FrameLayout(act).apply { setBackgroundColor(Color.rgb(10, 12, 18)) }
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        wv.setBackgroundColor(Color.TRANSPARENT)
+        wv.alpha = 0f
+        root.addView(wv, FrameLayout.LayoutParams(-1, -1))
+        val hint = TextView(act).apply {
+            text = "Click here to verify\nএখানে ক্লিক করে ভেরিফিকেশন করুন"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(dp(16), 0, dp(16), 0)
+            alpha = 0f
+        }
+        root.addView(hint, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        val spinner = ProgressBar(act)
+        root.addView(spinner, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+        val close = TextView(act).apply {
+            text = "✕"
+            setTextColor(Color.rgb(170, 175, 185))
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setOnClickListener { closeBrowserDialog() }
+        }
+        root.addView(close, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply { topMargin = dp(8); rightMargin = dp(8) })
+        d.setContentView(root)
+        d.setOnDismissListener {
+            verifyPoll?.let { ui.removeCallbacks(it) }
+            verifyPoll = null
+            try { wv.evaluateJavascript(verifyUndoJs, null) } catch (_: Throwable) {}
+            wv.alpha = 1f
+            wv.setBackgroundColor(Color.WHITE)
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            if (webView === wv && !destroyed) holder.addView(wv, FrameLayout.LayoutParams(-1, -1))
+            browserDialog = null
+            dialogTitle = null
+            verifyDialog = false
+            if (captureCount() > 0 && acceptLinks) {
+                val left = if (firstLinkAt > 0) keepOpenMs - (System.currentTimeMillis() - firstLinkAt) else 800L
+                scheduleFinish(session, left.coerceAtLeast(800L))
+            }
+        }
+        browserDialog = d
+        try { d.show() } catch (_: Throwable) { browserDialog = null; return }
+
+        val openedAt = System.currentTimeMillis()
+        var shown = false
+        var fallback = false
+        val poll = object : Runnable {
+            override fun run() {
+                if (browserDialog !== d || destroyed) return
+                if (fallback) { ui.postDelayed(this, 1000); return }
+                try {
+                    wv.evaluateJavascript(verifyFocusJs) { res ->
+                        if (browserDialog !== d) return@evaluateJavascript
+                        if (res?.contains("ok") == true) {
+                            if (!shown) {
+                                shown = true
+                                spinner.visibility = View.GONE
+                                wv.animate().alpha(1f).setDuration(150).start()
+                                // Hint sits just above the centred check box.
+                                hint.translationY = -(dp(48) + hint.height / 2f)
+                                hint.animate().alpha(1f).setDuration(150).start()
+                            }
+                        } else if (shown) {
+                            // The page changed (e.g. reloaded after the check): hide until the box is found again.
+                            shown = false
+                            wv.alpha = 0f
+                            hint.alpha = 0f
+                            spinner.visibility = View.VISIBLE
+                        } else if (System.currentTimeMillis() - openedAt > 12000) {
+                            // No standard check box on this page: show the whole page so the user can still verify.
+                            fallback = true
+                            spinner.visibility = View.GONE
+                            wv.setBackgroundColor(Color.WHITE)
+                            wv.alpha = 1f
+                            hint.alpha = 0f
+                        }
+                    }
+                } catch (_: Throwable) {}
+                ui.postDelayed(this, 400)
+            }
+        }
+        verifyPoll = poll
+        ui.postDelayed(poll, 300)
+    }
+
+    /** Hides every part of the Cloudflare page except the check box, and centres the box. Returns "ok" when found. */
+    private val verifyFocusJs = """(function(){try{
+ var d=document; if(!d.body) return 'wait';
+ function pick(){
+  var i=d.querySelector('input[name="cf-turnstile-response"],input[id^="cf-chl-widget"]');
+  if(i&&i.parentElement&&i.parentElement!==d.body) return i.parentElement;
+  var f=d.querySelector('iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"]');
+  if(f&&f.parentElement) return f.parentElement;
+  return d.querySelector('.cf-turnstile,#turnstile-wrapper,[data-sitekey]');
+ }
+ var w=pick(); if(!w) return 'none';
+ if(!d.getElementById('cl-verify-css')){ var s=d.createElement('style'); s.id='cl-verify-css';
+  s.textContent='html,body{background:transparent!important;overflow:hidden!important}'+
+   'body *{visibility:hidden!important}.cl-keep,.cl-keep *{visibility:visible!important}'+
+   '.cl-keep{position:fixed!important;left:50%!important;top:50%!important;transform:translate(-50%,-50%)!important;'+
+   'margin:0!important;z-index:2147483647!important;width:min(92vw,360px)!important;max-width:92vw!important;display:flex!important;justify-content:center!important}';
+  (d.head||d.documentElement).appendChild(s); }
+ if(!w.classList.contains('cl-keep')){ var o=d.querySelectorAll('.cl-keep'); for(var k=0;k<o.length;k++) o[k].classList.remove('cl-keep'); w.classList.add('cl-keep'); }
+ return 'ok';
+}catch(e){return 'err';}})()"""
+
+    private val verifyUndoJs = """(function(){try{var s=document.getElementById('cl-verify-css'); if(s) s.remove();
+ var o=document.querySelectorAll('.cl-keep'); for(var k=0;k<o.length;k++) o[k].classList.remove('cl-keep');}catch(e){}})()"""
 
     private fun showBrowserDialog(heading: String) {
         val wv = webView ?: return
@@ -516,6 +641,12 @@ class CaptureEngine(
         if (forSession != session || !acceptLinks || destroyed) return
         if (browserDialog != null) {
             ui.postDelayed({ finishCapture(forSession) }, 4000)
+            return
+        }
+        // Time spent on a human verification does not count: wait until the (extended) deadline.
+        val left = noLinkDeadline - System.currentTimeMillis()
+        if (captureCount() == 0 && left > 500) {
+            ui.postDelayed({ finishCapture(forSession) }, left)
             return
         }
         acceptLinks = false
