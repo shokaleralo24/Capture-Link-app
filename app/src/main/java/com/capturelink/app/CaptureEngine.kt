@@ -534,19 +534,24 @@ class CaptureEngine(
         val d = Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = FrameLayout(act).apply { setBackgroundColor(Color.rgb(10, 12, 18)) }
         (wv.parent as? ViewGroup)?.removeView(wv)
-        wv.setBackgroundColor(Color.TRANSPARENT)
-        wv.alpha = 0f
+        // The Cloudflare page is never changed: it stays exactly as the site sent it.
+        wv.setBackgroundColor(Color.WHITE)
+        wv.alpha = 1f
         root.addView(wv, FrameLayout.LayoutParams(-1, -1))
+        // Our own dark cover above the page, with a window cut out only over the check box.
+        val mask = VerifyMask(act, dp(10).toFloat())
+        root.addView(mask, FrameLayout.LayoutParams(-1, -1))
         val hint = TextView(act).apply {
-            text = "Click here to verify\nএখানে ক্লিক করে ভেরিফিকেশন করুন"
+            text = "Tick the box below to verify you're human.\nThe video will start automatically — please wait a moment.\n\n" +
+                "নিচের বক্সে টিক দিয়ে হিউম্যান ভেরিফিকেশন সম্পন্ন করুন।\nএরপর ভিডিও নিজে থেকেই চালু হবে — অনুগ্রহ করে একটু অপেক্ষা করুন।"
             setTextColor(Color.WHITE)
-            textSize = 16f
+            textSize = 15f
             gravity = Gravity.CENTER
             setLineSpacing(dp(3).toFloat(), 1f)
             setPadding(dp(16), 0, dp(16), 0)
             alpha = 0f
         }
-        root.addView(hint, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        root.addView(hint, FrameLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         val spinner = ProgressBar(act)
         root.addView(spinner, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
         val close = TextView(act).apply {
@@ -561,7 +566,6 @@ class CaptureEngine(
         d.setOnDismissListener {
             verifyPoll?.let { ui.removeCallbacks(it) }
             verifyPoll = null
-            try { wv.evaluateJavascript(verifyUndoJs, null) } catch (_: Throwable) {}
             if (webView === wv && !destroyed) exitCleanCheck(wv)
             wv.alpha = 1f
             wv.setBackgroundColor(Color.WHITE)
@@ -581,34 +585,39 @@ class CaptureEngine(
         val openedAt = System.currentTimeMillis()
         var shown = false
         var fallback = false
+        val pad = dp(8).toFloat()
         val poll = object : Runnable {
             override fun run() {
                 if (browserDialog !== d || destroyed) return
                 if (fallback) { ui.postDelayed(this, 1000); return }
                 try {
-                    wv.evaluateJavascript(verifyFocusJs) { res ->
+                    wv.evaluateJavascript(verifyFindJs) { raw ->
                         if (browserDialog !== d) return@evaluateJavascript
-                        if (res?.contains("ok") == true) {
-                            if (!shown) {
-                                shown = true
-                                spinner.visibility = View.GONE
-                                wv.animate().alpha(1f).setDuration(150).start()
-                                // Hint sits just above the centred check box.
-                                hint.translationY = -(dp(48) + hint.height / 2f)
-                                hint.animate().alpha(1f).setDuration(150).start()
+                        val res = raw?.trim('"') ?: ""
+                        if (res.startsWith("ok:")) {
+                            val n = res.substring(3).split(',').mapNotNull { it.toFloatOrNull() }
+                            if (n.size == 5 && n[4] > 0f && wv.width > 0) {
+                                val k = wv.width / n[4]
+                                mask.setHole(n[0] * k - pad, n[1] * k - pad, (n[0] + n[2]) * k + pad, (n[1] + n[3]) * k + pad)
+                                val above = mask.hole.top - hint.height - dp(14)
+                                hint.translationY = if (above >= dp(56)) above else mask.hole.bottom + dp(14)
+                                if (!shown) {
+                                    shown = true
+                                    spinner.visibility = View.GONE
+                                    hint.animate().alpha(1f).setDuration(150).start()
+                                }
                             }
                         } else if (shown) {
-                            // The page changed (e.g. reloaded after the check): hide until the box is found again.
+                            // The page changed (e.g. reloaded after the check): cover it until the box is found again.
                             shown = false
-                            wv.alpha = 0f
+                            mask.clearHole()
                             hint.alpha = 0f
                             spinner.visibility = View.VISIBLE
                         } else if (System.currentTimeMillis() - openedAt > 12000) {
                             // No standard check box on this page: show the whole page so the user can still verify.
                             fallback = true
                             spinner.visibility = View.GONE
-                            wv.setBackgroundColor(Color.WHITE)
-                            wv.alpha = 1f
+                            mask.visibility = View.GONE
                             hint.alpha = 0f
                         }
                     }
@@ -620,29 +629,43 @@ class CaptureEngine(
         ui.postDelayed(poll, 300)
     }
 
-    /** Hides every part of the Cloudflare page except the check box, and centres the box. Returns "ok" when found. */
-    private val verifyFocusJs = """(function(){try{
- var d=document; if(!d.body) return 'wait';
- function pick(){
-  var i=d.querySelector('input[name="cf-turnstile-response"],input[id^="cf-chl-widget"]');
-  if(i&&i.parentElement&&i.parentElement!==d.body) return i.parentElement;
-  var f=d.querySelector('iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"]');
-  if(f&&f.parentElement) return f.parentElement;
-  return d.querySelector('.cf-turnstile,#turnstile-wrapper,[data-sitekey]');
- }
- var w=pick(); if(!w) return 'none';
- if(!d.getElementById('cl-verify-css')){ var s=d.createElement('style'); s.id='cl-verify-css';
-  s.textContent='html,body{background:transparent!important;overflow:hidden!important}'+
-   'body *{visibility:hidden!important}.cl-keep,.cl-keep *{visibility:visible!important}'+
-   '.cl-keep{position:fixed!important;left:50%!important;top:50%!important;transform:translate(-50%,-50%)!important;'+
-   'margin:0!important;z-index:2147483647!important;width:min(92vw,360px)!important;max-width:92vw!important;display:flex!important;justify-content:center!important}';
-  (d.head||d.documentElement).appendChild(s); }
- if(!w.classList.contains('cl-keep')){ var o=d.querySelectorAll('.cl-keep'); for(var k=0;k<o.length;k++) o[k].classList.remove('cl-keep'); w.classList.add('cl-keep'); }
- return 'ok';
-}catch(e){return 'err';}})()"""
+    /** Dark cover with a see-through, touchable window over the check box. Touches elsewhere are blocked. */
+    private class VerifyMask(ctx: Context, private val radius: Float) : View(ctx) {
+        val hole = android.graphics.RectF()
+        private var hasHole = false
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(10, 12, 18) }
+        private val path = android.graphics.Path()
+        fun setHole(l: Float, t: Float, r: Float, b: Float) {
+            if (hasHole && hole.left == l && hole.top == t && hole.right == r && hole.bottom == b) return
+            hole.set(l, t, r, b); hasHole = true; invalidate()
+        }
+        fun clearHole() { if (hasHole) { hasHole = false; invalidate() } }
+        override fun onDraw(c: android.graphics.Canvas) {
+            path.reset()
+            path.fillType = android.graphics.Path.FillType.EVEN_ODD
+            path.addRect(0f, 0f, width.toFloat(), height.toFloat(), android.graphics.Path.Direction.CW)
+            if (hasHole) path.addRoundRect(hole, radius, radius, android.graphics.Path.Direction.CW)
+            c.drawPath(path, paint)
+        }
+        @android.annotation.SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(e: android.view.MotionEvent): Boolean = !(hasHole && hole.contains(e.x, e.y))
+    }
 
-    private val verifyUndoJs = """(function(){try{var s=document.getElementById('cl-verify-css'); if(s) s.remove();
- var o=document.querySelectorAll('.cl-keep'); for(var k=0;k<o.length;k++) o[k].classList.remove('cl-keep');}catch(e){}})()"""
+    /** Only reads where the Cloudflare check box is (nothing on the page is changed). Returns "ok:x,y,w,h,viewportWidth". */
+    private val verifyFindJs = """(function(){try{
+ var d=document; if(!d.body) return 'wait';
+ var c=[]; function add(e){ if(e&&c.indexOf(e)<0) c.push(e); }
+ var f=d.querySelectorAll('iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"]'); for(var i=0;i<f.length;i++) add(f[i]);
+ var ins=d.querySelectorAll('input[name="cf-turnstile-response"],input[id^="cf-chl-widget"]');
+ for(var i=0;i<ins.length;i++){ var p=ins[i].parentElement; if(p&&p!==d.body){ add(p); for(var k=0;k<p.children.length;k++) add(p.children[k]); } }
+ var o=d.querySelectorAll('.cf-turnstile,#turnstile-wrapper,[data-sitekey]'); for(var i=0;i<o.length;i++) add(o[i]);
+ var best=null,bestEl=null,bs=1e12;
+ for(var i=0;i<c.length;i++){ var r=c[i].getBoundingClientRect(); if(r.width<40||r.height<30) continue;
+  var sc=(r.height>=50&&r.height<=110&&r.width>=240&&r.width<=460)?0:r.width*r.height; if(sc<bs){bs=sc;best=r;bestEl=c[i];} }
+ if(!best||best.height>220) return 'none';
+ var vh=window.innerHeight||0; if(vh&&(best.top<0||best.bottom>vh)){ try{ bestEl.scrollIntoView({block:'center'}); }catch(e){} return 'wait'; }
+ return 'ok:'+[best.left,best.top,best.width,best.height,window.innerWidth].join(',');
+}catch(e){return 'err';}})()"""
 
     private fun showBrowserDialog(heading: String) {
         val wv = webView ?: return
