@@ -11,8 +11,28 @@ android {
         applicationId = "com.capturelink.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "1.8.1"
+    }
+
+    signingConfigs {
+        create("ras") {
+            val ks = System.getenv("RAS_KEYSTORE_PATH")
+            if (!ks.isNullOrBlank() && file(ks).exists()) {
+                storeFile = file(ks)
+                storePassword = System.getenv("RAS_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("RAS_KEY_ALIAS")
+                keyPassword = System.getenv("RAS_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            val ras = signingConfigs.getByName("ras")
+            signingConfig = if (ras.storeFile != null) ras else signingConfigs.getByName("debug")
+        }
     }
 
     compileOptions {
