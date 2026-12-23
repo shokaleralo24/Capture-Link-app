@@ -101,6 +101,10 @@ class CaptureEngine(
     private var destroyed = false
     private var noLinkDeadline = 0L
     private var verifyPoll: Runnable? = null
+    private var hookHandler: androidx.webkit.ScriptHandler? = null
+    /** True while a Cloudflare check runs on a page with none of our scripts in it. */
+    private var cleanCheck = false
+    private var cleanTried = -1
 
     init { createWebView() }
 
@@ -109,6 +113,14 @@ class CaptureEngine(
     fun links(): List<Captured> = synchronized(lock) { captured.values.toList() }
 
     private fun desktopMode() = act.getSharedPreferences("capture", Context.MODE_PRIVATE).getBoolean("desktop", true)
+
+    /** Sites that asked for a human check: always opened as the phone's own Chrome, so the check can pass. */
+    private fun phoneSites(): Set<String> = act.getSharedPreferences("capture", Context.MODE_PRIVATE).getStringSet("phone_sites", emptySet()) ?: emptySet()
+    private fun rememberPhoneSite(site: String) {
+        val p = act.getSharedPreferences("capture", Context.MODE_PRIVATE)
+        p.edit().putStringSet("phone_sites", HashSet(phoneSites()).apply { add(site) }).apply()
+    }
+    private fun desktopFor(site: String) = desktopMode() && (site.isEmpty() || !phoneSites().contains(site))
 
     // ================= public control =================
 
@@ -121,6 +133,7 @@ class CaptureEngine(
         if (host.isNullOrBlank()) { listener.onCaptureStatus("সঠিক ওয়েব URL নয়"); listener.onCaptureFinished(0); return }
         session++
         acceptLinks = false
+        webView?.let { restoreHooks(it) }
         synchronized(lock) { captured.clear() }
         firstLinkAt = 0L
         firstReported = -1
@@ -177,6 +190,7 @@ class CaptureEngine(
     private fun createWebView() {
         val wv = WebView(act)
         val s = wv.settings
+        cleanCheck = false
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         @Suppress("DEPRECATION")
@@ -276,6 +290,7 @@ class CaptureEngine(
             view?.title?.let { if (it.isNotBlank() && !it.startsWith("http") && !isChallenge(it, null)) currentTitle = it.trim() }
             onTitleOrPage(view?.title, url)
             act.runOnUiThread { if (captureCount() == 0 && acceptLinks) listener.onCaptureStatus("ভিডিও লিংক খোঁজা হচ্ছে…") }
+            if (cleanCheck) return
             if (!documentStartHook) try { view?.evaluateJavascript(frameHook, null) } catch (_: Throwable) {}
             scanPage()
             ui.postDelayed({ scanPage() }, 3000)
@@ -305,6 +320,7 @@ class CaptureEngine(
 
     private val frameHookSrc = """(function(){
  if(window.__clHook) return; window.__clHook=1;
+ try{ if(/(^|\.)challenges\.cloudflare\.com$/i.test(location.hostname)||/__cf_chl|\/cdn-cgi\/challenge-platform/i.test(location.pathname+location.search)) return; }catch(e){}
  if(!__NATIVE_MUTE__){ var hush=function(t){ try{ if(t&&(t.tagName==='VIDEO'||t.tagName==='AUDIO')){ t.muted=true; } }catch(e){} };
    ['play','playing','volumechange','loadedmetadata'].forEach(function(ev){ document.addEventListener(ev,function(e){ if(e.target&&!e.target.muted) hush(e.target); },true); });
    setInterval(function(){ try{ var ms=document.querySelectorAll('video,audio'); for(var i=0;i<ms.length;i++) if(!ms[i].muted) hush(ms[i]); }catch(e){} },1000); }
@@ -387,7 +403,7 @@ class CaptureEngine(
                 }
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                WebViewCompat.addDocumentStartJavaScript(wv, frameHook, setOf("*"))
+                hookHandler = WebViewCompat.addDocumentStartJavaScript(wv, frameHook, setOf("*"))
                 documentStartHook = true
             }
         } catch (_: Throwable) {}
@@ -416,7 +432,7 @@ class CaptureEngine(
         val s = wv.settings
         val base = try { WebSettings.getDefaultUserAgent(act) } catch (_: Throwable) { s.userAgentString ?: "" }
         Regex("Chrome/(\\d+)").find(base)?.groupValues?.get(1)?.let { chromeMajor = it }
-        val desktop = desktopMode()
+        val desktop = desktopFor(allowedSite)
         val ua = if (desktop)
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Safari/537.36"
         else
@@ -437,7 +453,7 @@ class CaptureEngine(
                 val brands = listOf(brand("Google Chrome", chromeMajor, full), brand("Chromium", chromeMajor, full), brand("Not_A Brand", "24", "24.0.0.0"))
                 val b = UserAgentMetadata.Builder().setBrandVersionList(brands).setFullVersion(full)
                 if (desktop) b.setPlatform("Windows").setPlatformVersion("10.0.0").setArchitecture("x86").setBitness(64).setModel("").setMobile(false)
-                else b.setPlatform("Android").setPlatformVersion("10.0.0").setArchitecture("").setModel("K").setMobile(true)
+                else b.setPlatform("Android").setPlatformVersion(Build.VERSION.RELEASE ?: "10").setArchitecture("").setModel(Build.MODEL ?: "").setMobile(true)
                 WebSettingsCompat.setUserAgentMetadata(s, b.build())
             }
         } catch (_: Throwable) {}
@@ -455,18 +471,57 @@ class CaptureEngine(
             if (destroyed) return@runOnUiThread
             if (isChallenge(title, url)) {
                 if (browserDialog == null) {
+                    webView?.let { enterCleanCheck(it) }
                     verifyDialog = true
                     showVerifyDialog()
                     listener.onCaptureStatus("Cloudflare যাচাই চাইছে")
                 }
-            } else if (verifyDialog && browserDialog != null && !title.isNullOrBlank()) {
+            } else if (verifyDialog && browserDialog != null && !title.isNullOrBlank() && !title.startsWith("http") &&
+                webView?.url.let { it != null && it != "about:blank" }) {
                 verifyDialog = false
+                webView?.let { exitCleanCheck(it) }
                 // Verified: give the page a fresh 45 s to deliver the video, then the player starts it automatically.
                 noLinkDeadline = System.currentTimeMillis() + 45000
                 listener.onCaptureStatus("যাচাই সম্পন্ন — ভিডিও খোঁজা চলছে…")
                 ui.postDelayed({ if (!verifyDialog) closeBrowserDialog() }, 600)
             }
         }
+    }
+
+    /**
+     * Cloudflare rejects the check box when the page is changed by our capture scripts or when the browser
+     * claims to be a Windows PC while it is really a phone. So, for the check, all our scripts are taken out,
+     * the browser shows itself as the phone's own Chrome, and the page is opened once more.
+     */
+    private fun enterCleanCheck(wv: WebView) {
+        if (cleanCheck || cleanTried == session) return
+        cleanTried = session
+        cleanCheck = true
+        try { hookHandler?.remove() } catch (_: Throwable) {}
+        hookHandler = null
+        documentStartHook = false
+        try { wv.removeJavascriptInterface("CaptureBridge") } catch (_: Throwable) {}
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER))
+                WebViewCompat.removeWebMessageListener(wv, "CaptureLinkFrames")
+        } catch (_: Throwable) {}
+        if (desktopMode() && allowedSite.isNotEmpty()) rememberPhoneSite(allowedSite)
+        applyIdentity(wv)
+        try { wv.reload() } catch (_: Throwable) {}
+    }
+
+    /** Puts the capture scripts back after the check. */
+    private fun restoreHooks(wv: WebView): Boolean {
+        if (!cleanCheck) return false
+        cleanCheck = false
+        try { wv.addJavascriptInterface(PageScanner(), "CaptureBridge") } catch (_: Throwable) {}
+        installFrameHook(wv)
+        return true
+    }
+
+    /** Check passed: scripts back, page opened again (the pass cookie keeps it open) so links are caught. */
+    private fun exitCleanCheck(wv: WebView) {
+        if (restoreHooks(wv)) try { wv.reload() } catch (_: Throwable) {}
     }
 
     /**
@@ -507,6 +562,7 @@ class CaptureEngine(
             verifyPoll?.let { ui.removeCallbacks(it) }
             verifyPoll = null
             try { wv.evaluateJavascript(verifyUndoJs, null) } catch (_: Throwable) {}
+            if (webView === wv && !destroyed) exitCleanCheck(wv)
             wv.alpha = 1f
             wv.setBackgroundColor(Color.WHITE)
             (wv.parent as? ViewGroup)?.removeView(wv)

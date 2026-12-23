@@ -361,11 +361,40 @@ public class PlayerActivity extends Activity {
             StringBuilder sb = new StringBuilder();
             if (captureMode) sb.append("Capture page:\n").append(capturePageUrl).append("\n\n");
             sb.append("Video URL:\n").append(cfg.url);
-            String ref = cfg.headers.get("Referer");
-            sb.append("\n\nReferer:\n").append(ref == null || ref.isEmpty() ? "(নেই)" : ref);
+            appendHeaders(sb, cfg);
             ((TextView) v).setText(sb.toString());
         }
         updatePlayerTitle();
+    }
+
+    /** Every header the player sends for this video, exactly as sent. */
+    private void appendHeaders(StringBuilder sb, StreamConfig cfg) {
+        sb.append("\n\nHeaders (প্লেয়ার যা পাঠাচ্ছে):");
+        Map<String, String> h = new LinkedHashMap<>(cfg.headers);
+        String ua = h.remove("User-Agent");
+        if (ua == null || ua.isEmpty()) ua = webUserAgent;
+        String ref = h.remove("Referer");
+        String manualCookie = null;
+        for (String k : new java.util.ArrayList<>(h.keySet())) if ("cookie".equalsIgnoreCase(k)) manualCookie = h.remove(k);
+        sb.append("\n\nReferer:\n").append(ref == null || ref.isEmpty() ? "(নেই)" : ref);
+        sb.append("\n\nUser-Agent:\n").append(ua == null || ua.isEmpty() ? "(প্লেয়ারের নিজস্ব)" : ua);
+        for (Map.Entry<String, String> e : h.entrySet()) sb.append("\n\n").append(e.getKey()).append(":\n").append(e.getValue());
+        String cookie = manualCookie;
+        if (cookie == null || cookie.isEmpty()) {
+            try {
+                okhttp3.HttpUrl u = okhttp3.HttpUrl.parse(cfg.url);
+                if (u != null && cookieJar != null && !cookieJar.isWiped()) {
+                    StringBuilder c = new StringBuilder();
+                    for (okhttp3.Cookie k : cookieJar.loadForRequest(u)) { if (c.length() > 0) c.append("; "); c.append(k.name()).append('=').append(k.value()); }
+                    cookie = c.toString();
+                } else if (u != null && useBrowserCookies) {
+                    cookie = android.webkit.CookieManager.getInstance().getCookie(cfg.url);
+                }
+            } catch (Throwable ignored) {}
+        }
+        sb.append("\n\nCookie:\n").append(cookie == null || cookie.isEmpty() ? "(নেই)" : cookie);
+        if (!cfg.drmScheme.isEmpty()) sb.append("\n\nDRM:\n").append(cfg.drmScheme);
+        if (!cfg.drmLicense.isEmpty()) sb.append("\n\nDRM License:\n").append(cfg.drmLicense);
     }
 
     private void copyLink() {
@@ -1212,6 +1241,7 @@ public class PlayerActivity extends Activity {
                     bufferingProgress.setVisibility(state == Player.STATE_BUFFERING ? View.VISIBLE : View.GONE);
                     if (state == Player.STATE_BUFFERING) setStatus("Buffering...");
                     else if (state == Player.STATE_READY) {
+                        updateInfoPanel();
                         setStatus("Playing / Ready");
                         try { initOrUpdateLoudnessEnhancer(player.getAudioSessionId()); } catch (Exception ignored) {}
                     } else if (state == Player.STATE_ENDED) { setStatus("Playback ended"); wipeCookies(); }
