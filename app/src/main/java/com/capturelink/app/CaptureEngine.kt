@@ -111,6 +111,9 @@ class CaptureEngine(
     private var userBrowser = false
     private var lastProbeAt = 0L
     private var widgetSeenAt = 0L
+    /** The web address the human check is on: the clean reload always opens this, never a blank page. */
+    private var checkUrl = ""
+    private var blankFixes = 0
 
     init { createWebView() }
 
@@ -325,8 +328,10 @@ class CaptureEngine(
             super.onReceivedHttpError(view, request, errorResponse)
             if (request?.isForMainFrame != true) return
             val h = errorResponse?.responseHeaders ?: return
-            if (h.entries.any { it.key.equals("cf-mitigated", true) && it.value.contains("challenge", true) })
-                act.runOnUiThread { startChallenge(1) }
+            if (h.entries.any { it.key.equals("cf-mitigated", true) && it.value.contains("challenge", true) }) {
+                val u = request.url?.toString().orEmpty()
+                act.runOnUiThread { startChallenge(1, u) }
+            }
         }
 
         /** A crashing/heavy page must not take the app down: rebuild the browser instead. */
@@ -513,10 +518,13 @@ class CaptureEngine(
     }
 
     /** Opens the dark cover for a human check; a plain web page window that is open is swapped for it. */
-    private fun startChallenge(kind: Int) {
+    private fun startChallenge(kind: Int, atUrl: String = "") {
         if (destroyed || verifyDialog) return
         val wv = webView ?: return
-        if (wv.url.isNullOrBlank() || wv.url == "about:blank") return
+        val target = pickUrl(atUrl, wv.url, currentPageUrl)
+        if (target.isEmpty()) return
+        checkUrl = target
+        blankFixes = 0
         browserDialog?.let { dropBrowserDialogQuietly(it) }
         challengeKind = kind
         // A full check page is opened once more without our scripts; a check box inside a page is left as it is.
@@ -540,6 +548,23 @@ class CaptureEngine(
             closeBrowserDialog()
             if (reopen) ui.postDelayed({ if (!verifyDialog && browserDialog == null && !destroyed) showBrowserDialog(browserHeading) }, 350)
         }, 600)
+    }
+
+    /** First real web address (http/https) among the candidates; never about:blank. */
+    private fun pickUrl(vararg c: String?): String {
+        for (u in c) if (!u.isNullOrBlank() && (u.startsWith("http://", true) || u.startsWith("https://", true))) return u
+        return ""
+    }
+
+    /**
+     * Opens the check address again. A plain reload() is not used: when the check is spotted while the page is
+     * still arriving, reload() opens the previous page (about:blank) and the user sees only a white screen.
+     */
+    private fun openCheckPage(wv: WebView) {
+        val target = pickUrl(checkUrl, wv.url, currentPageUrl)
+        if (target.isEmpty()) return
+        try { wv.stopLoading() } catch (_: Throwable) {}
+        ui.postDelayed({ if (!destroyed && webView === wv) try { wv.loadUrl(target) } catch (_: Throwable) {} }, 120)
     }
 
     /** Closes the plain web page window without its usual clean-up, so the check cover can take the page over. */
@@ -613,7 +638,7 @@ class CaptureEngine(
         } catch (_: Throwable) {}
         if (desktopMode() && allowedSite.isNotEmpty()) rememberPhoneSite(allowedSite)
         applyIdentity(wv)
-        try { wv.reload() } catch (_: Throwable) {}
+        openCheckPage(wv)
     }
 
     /** Puts the capture scripts back after the check. */
@@ -627,7 +652,10 @@ class CaptureEngine(
 
     /** Check passed: scripts back, page opened again (the pass cookie keeps it open) so links are caught. */
     private fun exitCleanCheck(wv: WebView) {
-        if (restoreHooks(wv)) try { wv.reload() } catch (_: Throwable) {}
+        if (restoreHooks(wv)) {
+            val target = pickUrl(wv.url, checkUrl, currentPageUrl)
+            if (target.isNotEmpty()) try { wv.loadUrl(target) } catch (_: Throwable) {}
+        }
     }
 
     /**
@@ -692,9 +720,27 @@ class CaptureEngine(
         var shown = false
         var fallback = false
         val pad = dp(8).toFloat()
+        var blankSince = 0L
         val poll = object : Runnable {
             override fun run() {
                 if (browserDialog !== d || destroyed) return
+                // Blank page (about:blank or an empty white document) under the cover: open the check address again.
+                val cur = wv.url
+                val isBlankUrl = cur.isNullOrBlank() || cur == "about:blank"
+                try {
+                    wv.evaluateJavascript("(function(){try{var b=document.body;return (!b||(b.innerText||'').trim().length+b.children.length===0)?'empty':'ok';}catch(e){return 'ok';}})()") { r ->
+                        if (browserDialog !== d) return@evaluateJavascript
+                        val empty = isBlankUrl || r?.trim('"') == "empty"
+                        val now = System.currentTimeMillis()
+                        if (!empty || wv.progress < 100) blankSince = 0L
+                        else if (blankSince == 0L) blankSince = now
+                        else if (now - blankSince > 2500 && blankFixes < 2) {
+                            blankFixes++
+                            blankSince = 0L
+                            openCheckPage(wv)
+                        }
+                    }
+                } catch (_: Throwable) {}
                 if (challengeKind == 2) try {
                     wv.evaluateJavascript(challengePageJs) { r ->
                         val v = r?.trim('"')
@@ -839,7 +885,7 @@ class CaptureEngine(
         cleanTried = -1
         widgetSeenAt = 0L
         listener.onCaptureStatus("যাচাই মুছে ফেলা হয়েছে — পেজ আবার খোলা হচ্ছে…")
-        try { wv.reload() } catch (_: Throwable) {}
+        try { wv.loadUrl(url) } catch (_: Throwable) {}
     }
 
     private fun closeBrowserDialog() {
